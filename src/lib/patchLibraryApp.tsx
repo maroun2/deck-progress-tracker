@@ -63,7 +63,7 @@ function patchLibraryApp() {
               // Find the inner container where we'll inject our badge
               const container = findInReactTree(
                 ret,
-                (x: ReactElement) =>
+                (x: any) =>
                   Array.isArray(x?.props?.children) &&
                   x?.props?.className?.includes(appDetailsClasses.InnerContainer)
               );
