@@ -80,8 +80,8 @@ def get_plugin_version():
             with open(plugin_json_path) as f:
                 data = json.load(f)
                 return data.get("version", "unknown")
-    except Exception:
-        pass
+    except Exception as e:
+        decky.logger.warning(f"Could not read plugin version from plugin.json: {e}")
     return "unknown"
 
 PLUGIN_VERSION = get_plugin_version()
@@ -205,6 +205,10 @@ class Plugin:
         self.sync_in_progress = False
         self.sync_current = 0
         self.sync_total = 0
+        # Set only while sync_library_with_playtime runs; unlike
+        # sync_in_progress it is always cleared in a finally block, so an
+        # interrupted progressive sync can never block library syncs.
+        self._library_sync_running = False
 
         logger.info("Plugin initialized successfully")
 
@@ -923,6 +927,11 @@ class Plugin:
                 achievement_data = {}
             game_names = {}
 
+        if getattr(self, "_library_sync_running", False):
+            logger.warning("sync_library_with_playtime ignored: a library sync is already running")
+            return {"success": False, "error": "Sync already in progress"}
+        self._library_sync_running = True
+
         try:
             logger.info(f"=== Starting sync with {len(game_data)} game entries ===")
 
@@ -1038,21 +1047,29 @@ class Plugin:
             self.sync_total = 0
             return {"success": False, "error": str(e)}
 
+        finally:
+            self._library_sync_running = False
+
     async def _fetch_game_name_from_steam_store(self, appid: str) -> Optional[str]:
         """Fetch game name from Steam's store API (works for uninstalled games)"""
         import urllib.request
         import json as json_lib
 
-        try:
-            url = f"https://store.steampowered.com/api/appdetails?appids={appid}"
+        url = f"https://store.steampowered.com/api/appdetails?appids={appid}"
+
+        def _request() -> Dict[str, Any]:
             req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
             with urllib.request.urlopen(req, timeout=5) as response:
-                data = json_lib.loads(response.read().decode())
-                if data.get(str(appid), {}).get('success'):
-                    name = data[str(appid)]['data'].get('name')
-                    return name
+                return json_lib.loads(response.read().decode())
+
+        try:
+            # Blocking urllib call: run it in a worker thread so the event loop
+            # (and the frontend's other backend calls) keep running.
+            data = await asyncio.to_thread(_request)
+            if data.get(str(appid), {}).get('success'):
+                return data[str(appid)]['data'].get('name')
         except Exception as e:
-            pass
+            logger.warning(f"Steam Store name lookup failed for appid {appid}: {e}")
 
         return None
 
