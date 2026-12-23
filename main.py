@@ -7,6 +7,7 @@ Decky Loader plugin for automatic game tagging
 import os
 import sys
 import asyncio
+import time
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
@@ -80,8 +81,8 @@ def get_plugin_version():
             with open(plugin_json_path) as f:
                 data = json.load(f)
                 return data.get("version", "unknown")
-    except Exception:
-        pass
+    except Exception as e:
+        decky.logger.warning(f"Could not read plugin version from plugin.json: {e}")
     return "unknown"
 
 PLUGIN_VERSION = get_plugin_version()
@@ -99,6 +100,9 @@ logger.info(f"Plugin dir: {PLUGIN_DIR}")
 # and let the frontend skip the library patch on older versions.
 MIN_DECKY_VERSION_STR = "3.3.1"
 MIN_DECKY_VERSION = (3, 3, 1)
+
+# A sync that reported no progress for this long is considered aborted.
+SYNC_PROGRESS_STALE_SECONDS = 120
 
 
 def _parse_decky_version(raw: str):
@@ -205,6 +209,19 @@ class Plugin:
         self.sync_in_progress = False
         self.sync_current = 0
         self.sync_total = 0
+        # Serializes sync_library_with_playtime: the frontend calls it for
+        # single games from several places (tag dialog, achievement watcher),
+        # so overlapping calls are normal and must not clobber each other's
+        # progress or DB writes.
+        self._library_sync_lock = asyncio.Lock()
+        # Last time a sync reported progress; get_sync_progress uses it to
+        # drop a progress flag left behind by an aborted progressive sync.
+        self._sync_progress_updated = 0.0
+        # While a progressive sync runs it owns the progress fields; library
+        # syncs started meanwhile leave them alone.
+        self._progressive_sync_active = False
+        # Per-game calls still being processed: a slow one is not stale.
+        self._progressive_calls_running = 0
 
         logger.info("Plugin initialized successfully")
 
@@ -753,6 +770,19 @@ class Plugin:
 
     async def get_sync_progress(self) -> Dict[str, Any]:
         """Get current sync progress for frontend to display"""
+        # A progressive (per-game) sync only clears its flag after the last
+        # game. If the frontend stopped midway (plugin reload, error), the flag
+        # would keep the Sync button disabled until Decky restarts.
+        if (self.sync_in_progress
+                and not self._library_sync_lock.locked()
+                and not self._progressive_calls_running
+                and time.monotonic() - self._sync_progress_updated > SYNC_PROGRESS_STALE_SECONDS):
+            logger.warning("Clearing stale sync progress (no update for "
+                           f"{SYNC_PROGRESS_STALE_SECONDS}s)")
+            self._progressive_sync_active = False
+            self.sync_in_progress = False
+            self.sync_current = 0
+            self.sync_total = 0
         return {
             "success": True,
             "syncing": self.sync_in_progress,
@@ -793,6 +823,7 @@ class Plugin:
         with all its data (playtime, achievements, name) for immediate processing.
         """
         logger.info("=== sync_single_game_with_data called ===")
+        counted = False
 
         try:
             # Extract parameters
@@ -812,9 +843,13 @@ class Plugin:
 
             # Update sync progress if part of bulk operation
             if is_bulk_sync:
+                counted = True
+                self._progressive_calls_running += 1
+                self._progressive_sync_active = True
                 self.sync_in_progress = True
                 self.sync_current = current_index
                 self.sync_total = total_count
+                self._sync_progress_updated = time.monotonic()
 
             # Extract game data
             # Some non-Steam shortcuts report playtime as a fractional-minute
@@ -858,7 +893,11 @@ class Plugin:
             # Clear sync progress after the last game, even if it failed -
             # otherwise the main panel keeps showing "Syncing" and the
             # Sync button stays disabled until Decky restarts.
+            if counted:
+                self._progressive_calls_running -= 1
+                self._sync_progress_updated = time.monotonic()
             if params.get('is_bulk_sync') and params.get('current_index', 0) >= params.get('total_count', 1):
+                self._progressive_sync_active = False
                 self.sync_in_progress = False
                 self.sync_current = 0
                 self.sync_total = 0
@@ -897,7 +936,13 @@ class Plugin:
             return {"success": False, "error": str(e)}
 
     async def sync_library_with_playtime(self, playtime_data_or_params: Dict[str, Any], achievement_data: Dict[str, Dict[str, int]] = None) -> Dict[str, Any]:
-        """Sync library using playtime and achievement data provided by frontend"""
+        """Sync library using playtime and achievement data provided by frontend.
+
+        Calls are serialized: a second call waits for the running one."""
+        async with self._library_sync_lock:
+            return await Plugin._sync_library_with_playtime_locked(self, playtime_data_or_params, achievement_data)
+
+    async def _sync_library_with_playtime_locked(self, playtime_data_or_params: Dict[str, Any], achievement_data: Dict[str, Dict[str, int]] = None) -> Dict[str, Any]:
         logger.info("=== sync_library_with_playtime called ===")
 
         # Handle Decky API passing all params as single dict
@@ -936,9 +981,12 @@ class Plugin:
             error_list = []
 
             # Set sync progress for universal tracking
-            self.sync_in_progress = True
-            self.sync_current = 0
-            self.sync_total = total
+            # A progressive sync may start or end while this one awaits, so
+            # check who owns the progress fields at every write.
+            if not self._progressive_sync_active:
+                self.sync_in_progress = True
+                self.sync_current = 0
+                self.sync_total = total
 
             hltb_requests = 0  # Track HLTB API requests for rate limiting
 
@@ -992,7 +1040,8 @@ class Plugin:
                     synced += 1
 
                     # Update sync progress
-                    self.sync_current = i + 1
+                    if not self._progressive_sync_active:
+                        self.sync_current = i + 1
 
                     # Track if this game got a new/changed tag
                     if result.get('tag_changed'):
@@ -1010,14 +1059,10 @@ class Plugin:
                     error_list.append({"appid": appid, "error": str(e)})
                     logger.error(f"[{i+1}/{total}] Failed: {game_name} - {e}")
                     # Update progress even on error
-                    self.sync_current = i + 1
+                    if not self._progressive_sync_active:
+                        self.sync_current = i + 1
 
             logger.info(f"Library sync completed: {synced}/{total} synced, {new_tags} new tags, {errors} errors")
-
-            # Clear sync progress
-            self.sync_in_progress = False
-            self.sync_current = 0
-            self.sync_total = 0
 
             return {
                 "success": True,
@@ -1032,27 +1077,35 @@ class Plugin:
             logger.error(f"sync_library_with_playtime failed: {e}")
             import traceback
             logger.error(traceback.format_exc())
-            # Clear sync progress on error
-            self.sync_in_progress = False
-            self.sync_current = 0
-            self.sync_total = 0
             return {"success": False, "error": str(e)}
+
+        finally:
+            # Also runs on cancellation, so progress can never stay set.
+            if not self._progressive_sync_active:
+                self.sync_in_progress = False
+                self.sync_current = 0
+                self.sync_total = 0
 
     async def _fetch_game_name_from_steam_store(self, appid: str) -> Optional[str]:
         """Fetch game name from Steam's store API (works for uninstalled games)"""
         import urllib.request
         import json as json_lib
 
-        try:
-            url = f"https://store.steampowered.com/api/appdetails?appids={appid}"
+        url = f"https://store.steampowered.com/api/appdetails?appids={appid}"
+
+        def _request() -> Dict[str, Any]:
             req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
             with urllib.request.urlopen(req, timeout=5) as response:
-                data = json_lib.loads(response.read().decode())
-                if data.get(str(appid), {}).get('success'):
-                    name = data[str(appid)]['data'].get('name')
-                    return name
+                return json_lib.loads(response.read().decode())
+
+        try:
+            # Blocking urllib call: run it in a worker thread so the event loop
+            # (and the frontend's other backend calls) keep running.
+            data = await asyncio.to_thread(_request)
+            if data.get(str(appid), {}).get('success'):
+                return data[str(appid)]['data'].get('name')
         except Exception as e:
-            pass
+            logger.warning(f"Steam Store name lookup failed for appid {appid}: {e}")
 
         return None
 

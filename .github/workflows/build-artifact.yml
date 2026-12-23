@@ -73,6 +73,9 @@ jobs:
           diff -r py_modules/vendor "$RUNNER_TEMP/vendor-check" \
             || { echo "::error::py_modules/vendor is out of date - run scripts/vendor-deps.sh and commit"; exit 1; }
 
+      - name: Run backend tests
+        run: npm test
+
       - name: Package plugin (same layout as the Decky store build)
         run: |
           # py_modules/ as-is, including the committed third-party deps in

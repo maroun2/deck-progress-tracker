@@ -4,6 +4,7 @@ Parses Steam VDF files to extract game information, playtime, and achievements
 Uses only standard library - no external vdf package
 """
 
+import asyncio
 import os
 import re
 from pathlib import Path
@@ -263,30 +264,40 @@ class SteamDataService:
             url = f"https://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/?key={api_key}&steamid={steamid64}&appid={appid}"
             req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
 
-            with urllib.request.urlopen(req, timeout=10) as response:
-                data = json_lib.loads(response.read().decode())
+            def _request() -> Dict[str, Any]:
+                with urllib.request.urlopen(req, timeout=10) as response:
+                    return json_lib.loads(response.read().decode())
 
-                playerstats = data.get('playerstats', {})
-                if not playerstats.get('success'):
-                    return {"total": 0, "unlocked": 0, "percentage": 0.0}
+            # Blocking urllib call: run it in a worker thread so the event
+            # loop keeps serving the frontend while the request is in flight.
+            data = await asyncio.to_thread(_request)
 
-                achievements = playerstats.get('achievements', [])
-                if not achievements:
-                    return {"total": 0, "unlocked": 0, "percentage": 0.0}
+            playerstats = data.get('playerstats', {})
+            if not playerstats.get('success'):
+                return {"total": 0, "unlocked": 0, "percentage": 0.0}
 
-                total = len(achievements)
-                unlocked = sum(1 for ach in achievements if ach.get('achieved') == 1)
-                percentage = (unlocked / total * 100) if total > 0 else 0.0
+            achievements = playerstats.get('achievements', [])
+            if not achievements:
+                return {"total": 0, "unlocked": 0, "percentage": 0.0}
 
-                logger.info(f"Steam Web API: appid {appid} = {unlocked}/{total} achievements ({percentage:.1f}%)")
+            total = len(achievements)
+            unlocked = sum(1 for ach in achievements if ach.get('achieved') == 1)
+            percentage = (unlocked / total * 100) if total > 0 else 0.0
 
-                return {
-                    "total": total,
-                    "unlocked": unlocked,
-                    "percentage": round(percentage, 2)
-                }
+            logger.info(f"Steam Web API: appid {appid} = {unlocked}/{total} achievements ({percentage:.1f}%)")
+
+            return {
+                "total": total,
+                "unlocked": unlocked,
+                "percentage": round(percentage, 2)
+            }
 
         except Exception as e:
+            # The request URL carries the API key and some messages quote it
+            # (InvalidURL for a key with a stray newline), so only network
+            # errors are logged with their text.
+            detail = f": {e}" if isinstance(e, OSError) else ""
+            logger.warning(f"Steam Web API achievements lookup failed for appid {appid}: {type(e).__name__}{detail}")
             return {"total": 0, "unlocked": 0, "percentage": 0.0}
 
     async def get_game_achievements(self, appid: str) -> Dict[str, Any]:
