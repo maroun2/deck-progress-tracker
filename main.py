@@ -7,6 +7,7 @@ Decky Loader plugin for automatic game tagging
 import os
 import sys
 import asyncio
+import time
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
@@ -99,6 +100,9 @@ logger.info(f"Plugin dir: {PLUGIN_DIR}")
 # and let the frontend skip the library patch on older versions.
 MIN_DECKY_VERSION_STR = "3.3.1"
 MIN_DECKY_VERSION = (3, 3, 1)
+
+# A sync that reported no progress for this long is considered aborted.
+SYNC_PROGRESS_STALE_SECONDS = 120
 
 
 def _parse_decky_version(raw: str):
@@ -205,10 +209,14 @@ class Plugin:
         self.sync_in_progress = False
         self.sync_current = 0
         self.sync_total = 0
-        # Set only while sync_library_with_playtime runs; unlike
-        # sync_in_progress it is always cleared in a finally block, so an
-        # interrupted progressive sync can never block library syncs.
-        self._library_sync_running = False
+        # Serializes sync_library_with_playtime: the frontend calls it for
+        # single games from several places (tag dialog, achievement watcher),
+        # so overlapping calls are normal and must not clobber each other's
+        # progress or DB writes.
+        self._library_sync_lock = asyncio.Lock()
+        # Last time a sync reported progress; get_sync_progress uses it to
+        # drop a progress flag left behind by an aborted progressive sync.
+        self._sync_progress_updated = 0.0
 
         logger.info("Plugin initialized successfully")
 
@@ -757,6 +765,17 @@ class Plugin:
 
     async def get_sync_progress(self) -> Dict[str, Any]:
         """Get current sync progress for frontend to display"""
+        # A progressive (per-game) sync only clears its flag after the last
+        # game. If the frontend stopped midway (plugin reload, error), the flag
+        # would keep the Sync button disabled until Decky restarts.
+        if (self.sync_in_progress
+                and not self._library_sync_lock.locked()
+                and time.monotonic() - self._sync_progress_updated > SYNC_PROGRESS_STALE_SECONDS):
+            logger.warning("Clearing stale sync progress (no update for "
+                           f"{SYNC_PROGRESS_STALE_SECONDS}s)")
+            self.sync_in_progress = False
+            self.sync_current = 0
+            self.sync_total = 0
         return {
             "success": True,
             "syncing": self.sync_in_progress,
@@ -819,6 +838,7 @@ class Plugin:
                 self.sync_in_progress = True
                 self.sync_current = current_index
                 self.sync_total = total_count
+                self._sync_progress_updated = time.monotonic()
 
             # Extract game data
             # Some non-Steam shortcuts report playtime as a fractional-minute
@@ -901,7 +921,13 @@ class Plugin:
             return {"success": False, "error": str(e)}
 
     async def sync_library_with_playtime(self, playtime_data_or_params: Dict[str, Any], achievement_data: Dict[str, Dict[str, int]] = None) -> Dict[str, Any]:
-        """Sync library using playtime and achievement data provided by frontend"""
+        """Sync library using playtime and achievement data provided by frontend.
+
+        Calls are serialized: a second call waits for the running one."""
+        async with self._library_sync_lock:
+            return await Plugin._sync_library_with_playtime_locked(self, playtime_data_or_params, achievement_data)
+
+    async def _sync_library_with_playtime_locked(self, playtime_data_or_params: Dict[str, Any], achievement_data: Dict[str, Dict[str, int]] = None) -> Dict[str, Any]:
         logger.info("=== sync_library_with_playtime called ===")
 
         # Handle Decky API passing all params as single dict
@@ -927,10 +953,9 @@ class Plugin:
                 achievement_data = {}
             game_names = {}
 
-        if getattr(self, "_library_sync_running", False):
-            logger.warning("sync_library_with_playtime ignored: a library sync is already running")
-            return {"success": False, "error": "Sync already in progress"}
-        self._library_sync_running = True
+        # Progress state of a progressive (per-game) sync that may be running
+        # alongside; restored afterwards instead of zeroed.
+        previous_progress = (self.sync_in_progress, self.sync_current, self.sync_total)
 
         try:
             logger.info(f"=== Starting sync with {len(game_data)} game entries ===")
@@ -948,6 +973,7 @@ class Plugin:
             self.sync_in_progress = True
             self.sync_current = 0
             self.sync_total = total
+            self._sync_progress_updated = time.monotonic()
 
             hltb_requests = 0  # Track HLTB API requests for rate limiting
 
@@ -1002,6 +1028,7 @@ class Plugin:
 
                     # Update sync progress
                     self.sync_current = i + 1
+                    self._sync_progress_updated = time.monotonic()
 
                     # Track if this game got a new/changed tag
                     if result.get('tag_changed'):
@@ -1023,11 +1050,6 @@ class Plugin:
 
             logger.info(f"Library sync completed: {synced}/{total} synced, {new_tags} new tags, {errors} errors")
 
-            # Clear sync progress
-            self.sync_in_progress = False
-            self.sync_current = 0
-            self.sync_total = 0
-
             return {
                 "success": True,
                 "total": total,
@@ -1041,14 +1063,11 @@ class Plugin:
             logger.error(f"sync_library_with_playtime failed: {e}")
             import traceback
             logger.error(traceback.format_exc())
-            # Clear sync progress on error
-            self.sync_in_progress = False
-            self.sync_current = 0
-            self.sync_total = 0
             return {"success": False, "error": str(e)}
 
         finally:
-            self._library_sync_running = False
+            # Also runs on cancellation, so progress can never stay set.
+            self.sync_in_progress, self.sync_current, self.sync_total = previous_progress
 
     async def _fetch_game_name_from_steam_store(self, appid: str) -> Optional[str]:
         """Fetch game name from Steam's store API (works for uninstalled games)"""

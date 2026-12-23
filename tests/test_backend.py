@@ -21,7 +21,8 @@ def make_plugin(db=None):
     plugin.sync_in_progress = False
     plugin.sync_current = 0
     plugin.sync_total = 0
-    plugin._library_sync_running = False
+    plugin._library_sync_lock = asyncio.Lock()
+    plugin._sync_progress_updated = time.monotonic()
     return plugin
 
 
@@ -59,7 +60,7 @@ async def ticks_while(coro, interval=0.01):
     return result, ticks
 
 
-class LibrarySyncGuardTests(unittest.IsolatedAsyncioTestCase):
+class LibrarySyncTests(unittest.IsolatedAsyncioTestCase):
     def _payload(self, n=2):
         return {
             "game_data": {str(i): {"playtime_minutes": 10} for i in range(1, n + 1)},
@@ -67,43 +68,40 @@ class LibrarySyncGuardTests(unittest.IsolatedAsyncioTestCase):
             "game_names": {},
         }
 
-    async def test_second_sync_rejected_while_first_runs(self):
+    async def test_overlapping_syncs_are_serialized_not_dropped(self):
         plugin = make_plugin()
         plugin.db.get_hltb_cache = mock.AsyncMock(return_value={"main_story": 1})
         gate = asyncio.Event()
-        started = asyncio.Event()
+        running = 0
+        max_running = 0
+        synced = []
 
         async def slow_sync(self, appid, *args, **kwargs):
-            started.set()
+            nonlocal running, max_running
+            running += 1
+            max_running = max(max_running, running)
+            synced.append(appid)
             await gate.wait()
+            running -= 1
             return {}
 
         with mock.patch.object(main.Plugin, "sync_game_with_playtime", slow_sync):
-            first = asyncio.create_task(main.Plugin.sync_library_with_playtime(plugin, self._payload()))
-            await started.wait()
-            self.assertTrue(plugin.sync_in_progress)
-
-            second = await asyncio.wait_for(
-                main.Plugin.sync_library_with_playtime(plugin, self._payload()), timeout=2)
-            self.assertEqual(second, {"success": False, "error": "Sync already in progress"})
-            # The rejected call must not reset the running sync's progress.
-            self.assertTrue(plugin.sync_in_progress)
-            self.assertEqual(plugin.sync_total, 2)
-
+            first = asyncio.create_task(main.Plugin.sync_library_with_playtime(plugin, self._payload(1)))
+            await asyncio.sleep(0.05)
+            second = asyncio.create_task(main.Plugin.sync_library_with_playtime(
+                plugin, {"game_data": {"9": {"playtime_minutes": 1}}, "achievement_data": {}, "game_names": {}}))
+            await asyncio.sleep(0.05)
+            self.assertEqual(synced, ["1"], "second sync must wait for the first")
             gate.set()
-            result = await first
+            results = await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
 
-        self.assertTrue(result["success"])
-        self.assertEqual(result["synced"], 2)
-        self.assertFalse(plugin.sync_in_progress)
-        self.assertFalse(plugin._library_sync_running)
+        self.assertEqual(synced, ["1", "9"])
+        self.assertEqual(max_running, 1)
+        self.assertTrue(all(r["success"] for r in results))
+        self.assertEqual((plugin.sync_in_progress, plugin.sync_current, plugin.sync_total), (False, 0, 0))
+        self.assertFalse(plugin._library_sync_lock.locked())
 
-        # A new sync is accepted again afterwards.
-        with mock.patch.object(main.Plugin, "sync_game_with_playtime", mock.AsyncMock(return_value={})):
-            again = await main.Plugin.sync_library_with_playtime(plugin, self._payload(1))
-        self.assertTrue(again["success"])
-
-    async def test_per_game_failure_clears_flags(self):
+    async def test_per_game_failure_clears_progress(self):
         plugin = make_plugin()
         plugin.db.get_hltb_cache = mock.AsyncMock(return_value=None)
         with mock.patch.object(main.Plugin, "sync_game_with_playtime",
@@ -111,19 +109,43 @@ class LibrarySyncGuardTests(unittest.IsolatedAsyncioTestCase):
             result = await main.Plugin.sync_library_with_playtime(plugin, self._payload())
         self.assertTrue(result["success"])
         self.assertEqual(result["errors"], 2)
-        self.assertFalse(plugin.sync_in_progress)
-        self.assertFalse(plugin._library_sync_running)
-        self.assertEqual((plugin.sync_current, plugin.sync_total), (0, 0))
+        self.assertEqual((plugin.sync_in_progress, plugin.sync_current, plugin.sync_total), (False, 0, 0))
 
-    async def test_unexpected_error_clears_flags(self):
+    async def test_unexpected_error_clears_progress_and_releases_lock(self):
         plugin = make_plugin()
         payload = self._payload()
         payload["game_names"] = ["not", "a", "dict"]  # .get() raises outside the per-game try
         result = await main.Plugin.sync_library_with_playtime(plugin, payload)
         self.assertFalse(result["success"])
-        self.assertFalse(plugin.sync_in_progress)
-        self.assertFalse(plugin._library_sync_running)
-        self.assertEqual((plugin.sync_current, plugin.sync_total), (0, 0))
+        self.assertEqual((plugin.sync_in_progress, plugin.sync_current, plugin.sync_total), (False, 0, 0))
+        self.assertFalse(plugin._library_sync_lock.locked())
+
+    async def test_cancelled_sync_clears_progress_and_releases_lock(self):
+        plugin = make_plugin()
+        plugin.db.get_hltb_cache = mock.AsyncMock(return_value={"main_story": 1})
+        started = asyncio.Event()
+
+        async def hang(self, appid, *args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        with mock.patch.object(main.Plugin, "sync_game_with_playtime", hang):
+            task = asyncio.create_task(main.Plugin.sync_library_with_playtime(plugin, self._payload()))
+            await started.wait()
+            self.assertTrue(plugin.sync_in_progress)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual((plugin.sync_in_progress, plugin.sync_current, plugin.sync_total), (False, 0, 0))
+        self.assertFalse(plugin._library_sync_lock.locked())
+
+    async def test_library_sync_restores_progress_of_running_progressive_sync(self):
+        plugin = make_plugin()
+        plugin.sync_in_progress, plugin.sync_current, plugin.sync_total = True, 5, 10
+        plugin.db.get_hltb_cache = mock.AsyncMock(return_value={"main_story": 1})
+        with mock.patch.object(main.Plugin, "sync_game_with_playtime", mock.AsyncMock(return_value={})):
+            await main.Plugin.sync_library_with_playtime(plugin, self._payload(1))
+        self.assertEqual((plugin.sync_in_progress, plugin.sync_current, plugin.sync_total), (True, 5, 10))
 
     async def test_bulk_single_game_sync_clears_progress_on_last_game(self):
         plugin = make_plugin()
@@ -135,6 +157,19 @@ class LibrarySyncGuardTests(unittest.IsolatedAsyncioTestCase):
             })
         self.assertFalse(result["success"])
         self.assertFalse(plugin.sync_in_progress)
+
+    async def test_stale_progressive_sync_flag_is_cleared(self):
+        plugin = make_plugin()
+        plugin.sync_in_progress, plugin.sync_current, plugin.sync_total = True, 3, 10
+
+        plugin._sync_progress_updated = time.monotonic()
+        self.assertTrue((await main.Plugin.get_sync_progress(plugin))["syncing"])
+
+        plugin._sync_progress_updated = time.monotonic() - main.SYNC_PROGRESS_STALE_SECONDS - 1
+        async with plugin._library_sync_lock:  # a library sync is running: not stale
+            self.assertTrue((await main.Plugin.get_sync_progress(plugin))["syncing"])
+        progress = await main.Plugin.get_sync_progress(plugin)
+        self.assertEqual((progress["syncing"], progress["current"], progress["total"]), (False, 0, 0))
 
 
 class NonBlockingNetworkTests(unittest.IsolatedAsyncioTestCase):
