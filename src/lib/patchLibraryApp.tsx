@@ -76,9 +76,13 @@ function patchLibraryApp() {
               const appid = getAppIdFromUrl();
 
               if (appid) {
-                // Inject our badge component at position 0 (first child, will use absolute positioning)
+                // Insert after the first child (the hero header), never before
+                // it: ProtonDB Badges inserts its badge at index 1, so anything
+                // we put at index 0 pushes theirs in front of the hero, which
+                // then paints over it (#21). Index 1 is safe whichever plugin
+                // patches first. Our badge is absolutely positioned.
                 container.props.children.splice(
-                  0,
+                  1,
                   0,
                   <GameTagBadge key="game-progress-tag" appid={appid} />
                 );
