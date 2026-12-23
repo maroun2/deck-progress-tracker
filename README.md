@@ -86,6 +86,16 @@ If you find this plugin useful, consider supporting its development — it helps
 2. Extract to: `~/homebrew/plugins/deck-progress-tracker/`
 3. Restart Decky Loader
 
+## Development
+
+```bash
+pnpm install        # or: npm install
+pnpm build          # builds dist/ (rollup)
+npm test            # backend tests (Python unittest, no Steam Deck needed)
+```
+
+The backend tests stub Decky's `decky` module and use only the Python standard library, so they run on any machine with Python 3.11+.
+
 ## Tag Logic
 
 The plugin uses a priority-based system where higher priority tags override lower ones:
