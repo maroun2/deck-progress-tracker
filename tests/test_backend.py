@@ -23,6 +23,8 @@ def make_plugin(db=None):
     plugin.sync_total = 0
     plugin._library_sync_lock = asyncio.Lock()
     plugin._sync_progress_updated = time.monotonic()
+    plugin._progressive_sync_active = False
+    plugin._progressive_calls_running = 0
     return plugin
 
 
@@ -139,8 +141,9 @@ class LibrarySyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((plugin.sync_in_progress, plugin.sync_current, plugin.sync_total), (False, 0, 0))
         self.assertFalse(plugin._library_sync_lock.locked())
 
-    async def test_library_sync_restores_progress_of_running_progressive_sync(self):
+    async def test_library_sync_leaves_progress_of_running_progressive_sync(self):
         plugin = make_plugin()
+        plugin._progressive_sync_active = True
         plugin.sync_in_progress, plugin.sync_current, plugin.sync_total = True, 5, 10
         plugin.db.get_hltb_cache = mock.AsyncMock(return_value={"main_story": 1})
         with mock.patch.object(main.Plugin, "sync_game_with_playtime", mock.AsyncMock(return_value={})):
@@ -157,6 +160,51 @@ class LibrarySyncTests(unittest.IsolatedAsyncioTestCase):
             })
         self.assertFalse(result["success"])
         self.assertFalse(plugin.sync_in_progress)
+
+    def _bulk_call(self, plugin, index, total):
+        return main.Plugin.sync_single_game_with_data(plugin, {
+            "appid": str(index), "game_data": {}, "is_bulk_sync": True,
+            "current_index": index, "total_count": total,
+        })
+
+    async def test_progressive_sync_ending_during_library_sync_stays_ended(self):
+        plugin = make_plugin()
+        plugin.db.get_hltb_cache = mock.AsyncMock(return_value={"main_story": 1})
+        gate = asyncio.Event()
+
+        async def sync_game(self, appid, *args, **kwargs):
+            if appid == "lib":
+                await gate.wait()
+            return {}
+
+        with mock.patch.object(main.Plugin, "sync_game_with_playtime", sync_game):
+            await self._bulk_call(plugin, 1, 2)
+            library = asyncio.create_task(main.Plugin.sync_library_with_playtime(
+                plugin, {"game_data": {"lib": {}}}))
+            await asyncio.sleep(0.05)
+            await self._bulk_call(plugin, 2, 2)
+            gate.set()
+            await asyncio.wait_for(library, timeout=5)
+
+        self.assertFalse((await main.Plugin.get_sync_progress(plugin))["syncing"])
+
+    async def test_slow_progressive_game_is_not_stale(self):
+        plugin = make_plugin()
+        gate = asyncio.Event()
+
+        async def sync_game(self, *args, **kwargs):
+            await gate.wait()
+            return {}
+
+        later = time.monotonic() + main.SYNC_PROGRESS_STALE_SECONDS + 60
+        with mock.patch.object(main.Plugin, "sync_game_with_playtime", sync_game):
+            call = asyncio.create_task(self._bulk_call(plugin, 1, 5))
+            await asyncio.sleep(0.05)
+            with mock.patch("main.time.monotonic", return_value=later):
+                self.assertTrue((await main.Plugin.get_sync_progress(plugin))["syncing"])
+            gate.set()
+            await asyncio.wait_for(call, timeout=5)
+        self.assertEqual(plugin._progressive_calls_running, 0)
 
     async def test_stale_progressive_sync_flag_is_cleared(self):
         plugin = make_plugin()
@@ -219,6 +267,18 @@ class NonBlockingNetworkTests(unittest.IsolatedAsyncioTestCase):
         warnings = decky_stub.log_handler.messages(logging.WARNING)
         self.assertTrue(any("appid 10" in m for m in warnings), warnings)
         self.assertFalse(any("SECRETKEY" in m for m in decky_stub.log_handler.messages()))
+
+
+class ApiKeyLoggingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_malformed_api_key_is_not_logged(self):
+        service = steam_data.SteamDataService()
+        # A stray newline makes http.client quote the whole URL in its error.
+        service.get_steam_api_key = mock.AsyncMock(return_value="SECRETKEY\n")
+        decky_stub.log_handler.records.clear()
+        await service.get_achievements_from_web_api("10", "7656")
+        messages = decky_stub.log_handler.messages()
+        self.assertTrue(any("InvalidURL" in m for m in messages), messages)
+        self.assertFalse(any("SECRETKEY" in m for m in messages), messages)
 
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):

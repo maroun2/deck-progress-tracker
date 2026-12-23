@@ -217,6 +217,11 @@ class Plugin:
         # Last time a sync reported progress; get_sync_progress uses it to
         # drop a progress flag left behind by an aborted progressive sync.
         self._sync_progress_updated = 0.0
+        # While a progressive sync runs it owns the progress fields; library
+        # syncs started meanwhile leave them alone.
+        self._progressive_sync_active = False
+        # Per-game calls still being processed: a slow one is not stale.
+        self._progressive_calls_running = 0
 
         logger.info("Plugin initialized successfully")
 
@@ -770,9 +775,11 @@ class Plugin:
         # would keep the Sync button disabled until Decky restarts.
         if (self.sync_in_progress
                 and not self._library_sync_lock.locked()
+                and not self._progressive_calls_running
                 and time.monotonic() - self._sync_progress_updated > SYNC_PROGRESS_STALE_SECONDS):
             logger.warning("Clearing stale sync progress (no update for "
                            f"{SYNC_PROGRESS_STALE_SECONDS}s)")
+            self._progressive_sync_active = False
             self.sync_in_progress = False
             self.sync_current = 0
             self.sync_total = 0
@@ -816,6 +823,7 @@ class Plugin:
         with all its data (playtime, achievements, name) for immediate processing.
         """
         logger.info("=== sync_single_game_with_data called ===")
+        counted = False
 
         try:
             # Extract parameters
@@ -835,6 +843,9 @@ class Plugin:
 
             # Update sync progress if part of bulk operation
             if is_bulk_sync:
+                counted = True
+                self._progressive_calls_running += 1
+                self._progressive_sync_active = True
                 self.sync_in_progress = True
                 self.sync_current = current_index
                 self.sync_total = total_count
@@ -882,7 +893,11 @@ class Plugin:
             # Clear sync progress after the last game, even if it failed -
             # otherwise the main panel keeps showing "Syncing" and the
             # Sync button stays disabled until Decky restarts.
+            if counted:
+                self._progressive_calls_running -= 1
+                self._sync_progress_updated = time.monotonic()
             if params.get('is_bulk_sync') and params.get('current_index', 0) >= params.get('total_count', 1):
+                self._progressive_sync_active = False
                 self.sync_in_progress = False
                 self.sync_current = 0
                 self.sync_total = 0
@@ -953,10 +968,6 @@ class Plugin:
                 achievement_data = {}
             game_names = {}
 
-        # Progress state of a progressive (per-game) sync that may be running
-        # alongside; restored afterwards instead of zeroed.
-        previous_progress = (self.sync_in_progress, self.sync_current, self.sync_total)
-
         try:
             logger.info(f"=== Starting sync with {len(game_data)} game entries ===")
 
@@ -970,10 +981,12 @@ class Plugin:
             error_list = []
 
             # Set sync progress for universal tracking
-            self.sync_in_progress = True
-            self.sync_current = 0
-            self.sync_total = total
-            self._sync_progress_updated = time.monotonic()
+            # A progressive sync may start or end while this one awaits, so
+            # check who owns the progress fields at every write.
+            if not self._progressive_sync_active:
+                self.sync_in_progress = True
+                self.sync_current = 0
+                self.sync_total = total
 
             hltb_requests = 0  # Track HLTB API requests for rate limiting
 
@@ -1027,8 +1040,8 @@ class Plugin:
                     synced += 1
 
                     # Update sync progress
-                    self.sync_current = i + 1
-                    self._sync_progress_updated = time.monotonic()
+                    if not self._progressive_sync_active:
+                        self.sync_current = i + 1
 
                     # Track if this game got a new/changed tag
                     if result.get('tag_changed'):
@@ -1046,7 +1059,8 @@ class Plugin:
                     error_list.append({"appid": appid, "error": str(e)})
                     logger.error(f"[{i+1}/{total}] Failed: {game_name} - {e}")
                     # Update progress even on error
-                    self.sync_current = i + 1
+                    if not self._progressive_sync_active:
+                        self.sync_current = i + 1
 
             logger.info(f"Library sync completed: {synced}/{total} synced, {new_tags} new tags, {errors} errors")
 
@@ -1067,7 +1081,10 @@ class Plugin:
 
         finally:
             # Also runs on cancellation, so progress can never stay set.
-            self.sync_in_progress, self.sync_current, self.sync_total = previous_progress
+            if not self._progressive_sync_active:
+                self.sync_in_progress = False
+                self.sync_current = 0
+                self.sync_total = 0
 
     async def _fetch_game_name_from_steam_store(self, appid: str) -> Optional[str]:
         """Fetch game name from Steam's store API (works for uninstalled games)"""

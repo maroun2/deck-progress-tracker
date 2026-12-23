@@ -293,8 +293,11 @@ class SteamDataService:
             }
 
         except Exception as e:
-            # The request URL carries the API key: log only the error type/message.
-            logger.warning(f"Steam Web API achievements lookup failed for appid {appid}: {type(e).__name__}: {e}")
+            # The request URL carries the API key and some messages quote it
+            # (InvalidURL for a key with a stray newline), so only network
+            # errors are logged with their text.
+            detail = f": {e}" if isinstance(e, OSError) else ""
+            logger.warning(f"Steam Web API achievements lookup failed for appid {appid}: {type(e).__name__}{detail}")
             return {"total": 0, "unlocked": 0, "percentage": 0.0}
 
     async def get_game_achievements(self, appid: str) -> Dict[str, Any]:
