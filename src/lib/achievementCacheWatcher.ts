@@ -6,14 +6,15 @@
 import { syncSingleGameWithFrontendData } from './syncUtils';
 
 let lastUrl = '';
-let syncTimeout: NodeJS.Timeout | null = null;
+let syncTimeout: ReturnType<typeof setTimeout> | null = null;
+let urlPoll: ReturnType<typeof setInterval> | null = null;
 
 /**
  * Start watching for URL changes to detect when user views achievements
  */
 export function startAchievementCacheWatcher() {
   // Poll for URL changes every 500ms
-  setInterval(() => {
+  urlPoll = setInterval(() => {
     const currentUrl = window.location.href;
 
     if (currentUrl !== lastUrl) {
@@ -72,6 +73,11 @@ export function startAchievementCacheWatcher() {
  * Stop watching for URL changes
  */
 export function stopAchievementCacheWatcher() {
+  if (urlPoll) {
+    clearInterval(urlPoll);
+    urlPoll = null;
+  }
+  lastUrl = '';
   if (syncTimeout) {
     clearTimeout(syncTimeout);
     syncTimeout = null;
