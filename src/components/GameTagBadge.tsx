@@ -7,7 +7,7 @@
 
 import React, { useState, useEffect, useLayoutEffect, useRef, FC } from 'react';
 import { call } from '@decky/api';
-import { appDetailsClasses, appDetailsHeaderClasses, Button } from '@decky/ui';
+import { appDetailsClasses, appDetailsHeaderClasses, Button, showModal, ShowModalResult } from '@decky/ui';
 import { TAG_STYLES } from './GameTag';
 import { TagIcon } from './TagIcon';
 import { CustomizableTagType, TAG_COLOR_SETTING_KEY, resolveTagLabel, resolveTagColor } from '../lib/tagCustomization';
@@ -124,14 +124,13 @@ interface GameTagBadgeProps {
 
 /**
  * GameTagBadge - Main component injected into library app page
- * Shows tag badge or "Add Tag" button, with TagManager modal
+ * Shows tag badge or "Add Tag" button, which opens the TagManager window
  * Position is configurable via plugin settings (defaults to top-right,
  * opposite side from ProtonDB's default top-left)
  */
 export const GameTagBadge: FC<GameTagBadgeProps> = ({ appid }) => {
   const { t } = useTranslation();
   const { tag, loading, error, refetch } = useGameTag(appid);
-  const [showManager, setShowManager] = useState(false);
   const [show, setShow] = useState(true);
   const [position, setPosition] = useState(DEFAULT_BADGE_POSITION);
   const [tagCustomization, setTagCustomization] = useState(EMPTY_TAG_CUSTOMIZATION);
@@ -140,12 +139,16 @@ export const GameTagBadge: FC<GameTagBadgeProps> = ({ appid }) => {
   // badge and no "Add Tag" button, unless they were tagged manually.
   const [hidden, setHidden] = useState(() => !!getLibraryBadgeState().hidden[appid]);
   const ref = useRef<HTMLDivElement | null>(null);
+  const manager = useRef<ShowModalResult | null>(null);
 
   useEffect(() => {
     const update = () => setHidden(!!getLibraryBadgeState().hidden[appid]);
     update();
     return subscribeLibraryBadges(update);
   }, [appid]);
+
+  // Leaving the page (or stopping the plugin) closes its window too
+  useEffect(() => () => manager.current?.Close(), [appid]);
 
   useLayoutEffect(() => {
     const headerElement = findHeaderElement(ref.current);
@@ -241,12 +244,17 @@ export const GameTagBadge: FC<GameTagBadgeProps> = ({ appid }) => {
   }
 
   const handleClick = () => {
-    setShowManager(true);
-  };
-
-  const handleClose = () => {
-    setShowManager(false);
-    refetch();
+    if (manager.current) return;
+    manager.current = showModal(
+      <TagManager
+        appid={appid}
+        onClosed={() => {
+          manager.current = null;
+          refetch();
+        }}
+      />,
+      window
+    );
   };
 
   const containerStyle = buildContainerStyle(position.badge_position_h, position.badge_position_v, bannerHeight, position.badge_overlap_offset);
@@ -259,49 +267,40 @@ export const GameTagBadge: FC<GameTagBadgeProps> = ({ appid }) => {
     : t('badge.clickToAddTag');
 
   return (
-    <>
-      <div ref={ref} style={containerStyle}>
-        {show && (
-          <Button
-            onClick={handleClick}
-            {...({ title: tooltip } as object)}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '8px',
-              padding: '8px 16px',
-              borderRadius: BADGE_BORDER_RADIUS,
-              fontSize: '14px',
-              fontWeight: 'bold',
-              color: tagStyle ? 'white' : NO_TAG_STYLE.color,
-              background: tagStyle ? (hasCustomColor ? customColor! : tagStyle.background) : NO_TAG_STYLE.background,
-              border: tagStyle ? 'none' : NO_TAG_STYLE.border,
-              boxShadow: '0 4px 6px rgba(0,0,0,0.3)',
-              minWidth: 'auto',
-            }}
-          >
-            {tagStyle && tagType ? (
-              <>
-                <TagIcon type={tagType} size={18} color="white" />
-                <span>{resolveTagLabel(tagType, tagCustomization, t)}</span>
-                {tag?.is_manual && <span style={{ fontSize: '12px', opacity: 0.8 }}>✎</span>}
-              </>
-            ) : (
-              <>
-                <span style={{ fontSize: '16px' }}>+</span>
-                <span>{t('badge.addTag')}</span>
-              </>
-            )}
-          </Button>
-        )}
-      </div>
-      {/* Rendered outside the (possibly transform: translate(...)) positioned
-          wrapper above: a `transform` on an ancestor makes it the containing
-          block for `position: fixed` descendants, which would shrink this
-          modal's overlay down to the badge's own box instead of the viewport. */}
-      {show && showManager && (
-        <TagManager appid={appid} onClose={handleClose} />
+    <div ref={ref} style={containerStyle}>
+      {show && (
+        <Button
+          onClick={handleClick}
+          {...({ title: tooltip } as object)}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '8px 16px',
+            borderRadius: BADGE_BORDER_RADIUS,
+            fontSize: '14px',
+            fontWeight: 'bold',
+            color: tagStyle ? 'white' : NO_TAG_STYLE.color,
+            background: tagStyle ? (hasCustomColor ? customColor! : tagStyle.background) : NO_TAG_STYLE.background,
+            border: tagStyle ? 'none' : NO_TAG_STYLE.border,
+            boxShadow: '0 4px 6px rgba(0,0,0,0.3)',
+            minWidth: 'auto',
+          }}
+        >
+          {tagStyle && tagType ? (
+            <>
+              <TagIcon type={tagType} size={18} color="white" />
+              <span>{resolveTagLabel(tagType, tagCustomization, t)}</span>
+              {tag?.is_manual && <span style={{ fontSize: '12px', opacity: 0.8 }}>✎</span>}
+            </>
+          ) : (
+            <>
+              <span style={{ fontSize: '16px' }}>+</span>
+              <span>{t('badge.addTag')}</span>
+            </>
+          )}
+        </Button>
       )}
-    </>
+    </div>
   );
 };

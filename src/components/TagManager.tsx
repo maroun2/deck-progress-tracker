@@ -1,11 +1,14 @@
 /**
  * TagManager Component
- * Modal for managing game tags manually
+ * Modal for managing game tags manually. Shown with Steam's own modal
+ * (showModal), which keeps the gamepad focus inside and closes only the
+ * window on B. An overlay drawn on the game page left the focus on the page
+ * behind it, so B went back to Home.
  */
 
 import React, { FC, useState, useEffect } from 'react';
 import { call } from '@decky/api';
-import { Focusable, DialogButton, TextField } from '@decky/ui';
+import { Focusable, DialogButton, ModalRoot, TextField } from '@decky/ui';
 import { GameDetails, HLTBData, PluginSettings } from '../types';
 import { TagIcon } from './TagIcon';
 import { TAG_STYLES } from './GameTag';
@@ -24,10 +27,13 @@ const EMPTY_TAG_CUSTOMIZATION: Pick<
 
 interface TagManagerProps {
   appid: string;
-  onClose: () => void;
+  /** Called once the window is gone, however it was closed. */
+  onClosed: () => void;
+  /** Passed in by showModal. */
+  closeModal?: () => void;
 }
 
-export const TagManager: FC<TagManagerProps> = ({ appid, onClose }) => {
+export const TagManager: FC<TagManagerProps> = ({ appid, onClosed, closeModal }) => {
   const { t } = useTranslation();
   const [details, setDetails] = useState<GameDetails | null>(null);
   const [loading, setLoading] = useState(true);
@@ -43,6 +49,8 @@ export const TagManager: FC<TagManagerProps> = ({ appid, onClose }) => {
   useEffect(() => {
     fetchDetails();
   }, [appid]);
+
+  useEffect(() => onClosed, []);
 
   useEffect(() => {
     (async () => {
@@ -171,24 +179,20 @@ export const TagManager: FC<TagManagerProps> = ({ appid, onClose }) => {
 
   if (loading) {
     return (
-      <div style={styles.modal}>
-        <div style={styles.content}>
-          <div style={styles.loading}>{t('tagManager.loading')}</div>
-        </div>
-      </div>
+      <ModalRoot closeModal={closeModal}>
+        <div style={styles.loading}>{t('tagManager.loading')}</div>
+      </ModalRoot>
     );
   }
 
   if (error || !details || !details.success) {
     return (
-      <div style={styles.modal}>
-        <div style={styles.content}>
-          <div style={styles.error}>{error || t('tagManager.failedToLoad')}</div>
-          <Focusable>
-            <DialogButton onClick={onClose}>{t('tagManager.close')}</DialogButton>
-          </Focusable>
-        </div>
-      </div>
+      <ModalRoot closeModal={closeModal}>
+        <div style={styles.error}>{error || t('tagManager.failedToLoad')}</div>
+        <Focusable>
+          <DialogButton onClick={closeModal}>{t('tagManager.close')}</DialogButton>
+        </Focusable>
+      </ModalRoot>
     );
   }
 
@@ -197,8 +201,8 @@ export const TagManager: FC<TagManagerProps> = ({ appid, onClose }) => {
   const hltb = details.hltb_data;
 
   return (
-    <div style={styles.modal} onClick={onClose}>
-      <div style={styles.content} onClick={(e) => e.stopPropagation()}>
+    <ModalRoot closeModal={closeModal}>
+      <div style={styles.content}>
         {/* Header: Game name with current tag */}
         <div style={styles.header}>
           <h2 style={styles.title}>{stats?.game_name || t('tagManager.gameFallback', { appid })}</h2>
@@ -351,36 +355,16 @@ export const TagManager: FC<TagManagerProps> = ({ appid, onClose }) => {
           </div>
         </div>
 
-        <Focusable onClick={onClose} onActivate={onClose} style={styles.closeButton}>
+        <Focusable onClick={closeModal} onActivate={closeModal} style={styles.closeButton}>
           {t('tagManager.close')}
         </Focusable>
       </div>
-    </div>
+    </ModalRoot>
   );
 };
 
 const styles: Record<string, React.CSSProperties> = {
-  modal: {
-    position: 'fixed',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    backgroundColor: 'rgba(0, 0, 0, 0.8)',
-    display: 'flex',
-    alignItems: 'flex-start',
-    justifyContent: 'center',
-    paddingTop: '80px',
-    zIndex: 10000,
-  },
   content: {
-    backgroundColor: '#1a1a1a',
-    borderRadius: '8px',
-    padding: '24px',
-    maxWidth: '650px',
-    width: '90%',
-    maxHeight: '80vh',
-    overflow: 'auto',
     color: 'white',
   },
   header: {
