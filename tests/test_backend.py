@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -12,6 +13,7 @@ from tests import decky_stub
 
 import main  # noqa: E402  (needs the decky stub installed first)
 import steam_data  # noqa: E402
+import sync_rules  # noqa: E402
 from database import Database  # noqa: E402
 
 
@@ -288,7 +290,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         await self.db.init_database()
 
     async def asyncTearDown(self):
-        await self.db.close()
+        self.db.close()
         self.tmp.cleanup()
 
     async def test_tag_round_trip(self):
@@ -309,6 +311,174 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await self.db.get_setting("flag"), True)
         self.assertEqual(await self.db.get_setting("threshold"), 85.0)
         self.assertFalse(await self.db.set_setting("nothing", None))
+
+
+class StopSignalTests(unittest.TestCase):
+    """Decky Loader stops a plugin with SIGTERM and closes its socket. The
+    loader's read loop in the plugin process then never yields again."""
+
+    SCRIPT = """
+import asyncio, logging, os, signal, sys, tempfile, time
+from tests import decky_stub
+import main
+
+async def shutdown(plugin):
+    await plugin._unload()
+    sys.exit(0)
+
+async def run():
+    # Order as in Decky Loader: its handler is installed before _main runs
+    loop = asyncio.get_running_loop()
+    plugin = main.Plugin()
+    stopping = asyncio.Event()
+
+    def on_signal():
+        asyncio.ensure_future(shutdown(plugin))
+        stopping.set()
+
+    async def closed_socket_reader():
+        await stopping.wait()
+        while True:
+            pass
+
+    loop.add_signal_handler(signal.SIGTERM, on_signal)
+    main.decky.logger.addHandler(logging.StreamHandler(sys.stdout))
+    os.environ['DECKY_PLUGIN_RUNTIME_DIR'] = tempfile.mkdtemp()
+    await plugin._main()
+    reader = asyncio.ensure_future(closed_socket_reader())
+    request = asyncio.ensure_future(asyncio.to_thread(time.sleep, 30))
+    await asyncio.sleep(0.1)
+    os.write(1, b'READY\\n')
+    await asyncio.sleep(60)
+
+asyncio.run(run())
+"""
+
+    def test_stops_with_blocked_event_loop_and_running_request(self):
+        process = subprocess.Popen(
+            [sys.executable, "-c", self.SCRIPT], cwd=decky_stub.REPO_ROOT,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        try:
+            for line in process.stdout:
+                if "READY" in line:
+                    break
+            process.terminate()
+            output, _ = process.communicate(timeout=10)
+        finally:
+            process.kill()
+        self.assertIn("Database connection closed", output)
+        self.assertEqual(process.returncode, 0)
+
+
+class UnloadNeverWaitsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unload_finishes_in_one_step(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plugin = make_plugin(Database(os.path.join(directory, "test.db")))
+            await plugin.db.init_database()
+            plugin.dropped_task = asyncio.create_task(asyncio.sleep(60))
+            await asyncio.sleep(0)
+            close = plugin.db.close
+            # Slow enough that a thread can't be done before it is awaited
+            plugin.db.close = lambda: (time.sleep(0.05), close())
+            with self.assertRaises(StopIteration, msg="_unload must not wait for the event loop"):
+                plugin._unload().send(None)
+            self.assertIsNone(plugin.db.connection)
+
+
+class SyncReasonTests(unittest.TestCase):
+    NOW = 1_800_000_000
+
+    def reason(self, game=None, appid="70", known=0, settings=None, **stored):
+        base = {"game_name": "Game", "playtime_minutes": 100, "rt_last_time_played": self.NOW - 1000,
+                "total_achievements": 10, "unlocked_achievements": 2, "is_hidden": 0, "tag": "in_progress",
+                "is_manual": 0, "has_hltb": 1, "main_story": 50, "checked_at": self.NOW - 100, "complete": 1}
+        base.update(stored)
+        now = {"playtime_minutes": 100, "rt_last_time_played": self.NOW - 1000, "is_tool": False, "name": "Game"}
+        now.update(game or {})
+        return sync_rules.sync_reason(appid, now, base, settings or {}, self.NOW, known)
+
+    def test_unchanged_game_is_skipped(self):
+        self.assertIsNone(self.reason())
+        self.assertIsNone(self.reason({"achievements": {"total": 10, "unlocked": 2}}))
+        # Playtime never shrinks in the database either
+        self.assertIsNone(self.reason({"playtime_minutes": 0}))
+
+    def test_new_games_and_changes_are_due(self):
+        self.assertEqual(sync_rules.sync_reason("70", {}, None, {}, self.NOW), "never checked")
+        self.assertEqual(self.reason(checked_at=None), "never checked")
+        self.assertEqual(self.reason({"playtime_minutes": "101.5"}), "playtime")
+        self.assertEqual(self.reason({"rt_last_time_played": self.NOW}), "last played")
+        self.assertEqual(self.reason({"name": "Renamed"}), "name")
+        self.assertEqual(self.reason({"is_tool": True}), "hidden")
+        self.assertEqual(self.reason({"achievements": {"total": 10, "unlocked": 3}}), "achievements")
+
+    def test_tag_rules_changed_by_time_or_settings(self):
+        long_ago = self.NOW - 400 * 24 * 3600
+        self.assertEqual(self.reason({"rt_last_time_played": long_ago}, rt_last_time_played=long_ago), "tag")
+        self.assertEqual(self.reason(settings={"mastered_threshold": 20}), "tag")
+        self.assertIsNone(self.reason(settings={"mastered_threshold": 20}, is_manual=1))
+
+    def test_non_steam_games(self):
+        shortcut = "3000000000"
+        self.assertIsNone(self.reason(appid=shortcut))
+        self.assertIsNone(self.reason(appid=shortcut, has_hltb=0, main_story=None, is_hidden=1))
+        self.assertEqual(self.reason(appid=shortcut, known=150), "playtime")
+
+    def test_checks_expire(self):
+        day = 24 * 3600
+        self.assertIsNone(self.reason(complete=0, checked_at=self.NOW - 3600))
+        self.assertEqual(self.reason(complete=0, checked_at=self.NOW - 7 * 3600), "incomplete check")
+        self.assertIsNone(self.reason(checked_at=self.NOW - 13 * day))
+        self.assertEqual(self.reason(checked_at=self.NOW - 21 * day), "old check")
+
+
+class LibraryPlanTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.db = Database(os.path.join(self._dir.name, "test.db"))
+        await self.db.init_database()
+        self.plugin = make_plugin(self.db)
+        self.plugin.steam_service = mock.Mock(get_game_playtime=mock.AsyncMock(return_value=0))
+        self.plugin.hltb_service = mock.Mock(available=True, search_game=mock.AsyncMock(return_value={}))
+
+    async def asyncTearDown(self):
+        self.db.close()
+        self._dir.cleanup()
+
+    GAMES = {str(i): {"playtime_minutes": 40 * i, "rt_last_time_played": None, "is_tool": False,
+                      "name": f"Title {i}"} for i in range(4)}
+
+    async def _sync(self, appids, answered=True):
+        for appid in appids:
+            game = self.GAMES[appid]
+            result = await self.plugin.sync_single_game_with_data({
+                "appid": appid, "game_data": game, "achievement_data": None,
+                "achievements_answered": answered, "game_name": game["name"]})
+            self.assertTrue(result["success"])
+
+    async def _due(self, games=None):
+        return (await self.plugin.plan_library_sync({"games": games or self.GAMES}))["due"]
+
+    async def test_second_start_has_nothing_to_do(self):
+        self.assertEqual(await self._due(), list(self.GAMES))
+        await self._sync(await self._due())
+        self.assertEqual(await self._due(), [])
+
+    async def test_only_the_played_game_is_due(self):
+        await self._sync(self.GAMES)
+        games = {**self.GAMES, "2": {**self.GAMES["2"], "playtime_minutes": 300}}
+        self.assertEqual(await self._due(games), ["2"])
+        await self.plugin.set_manual_tag("1", "completed")
+        self.assertEqual(await self._due(), [])
+
+    async def test_unanswered_lookups_are_marked_incomplete(self):
+        await self._sync(["0"], answered=False)
+        self.plugin.hltb_service.search_game.return_value = None
+        await self._sync(["1"])
+        self.plugin.hltb_service.available = False
+        await self._sync(["2"])
+        state = await self.db.get_sync_state()
+        self.assertEqual([state[i]["complete"] for i in "012"], [0, 0, 1])
 
 
 class PureFunctionTests(unittest.TestCase):

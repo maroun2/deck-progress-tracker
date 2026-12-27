@@ -46,11 +46,26 @@ class Database:
         self.connection = await self._run(self._connect_sync)
         logger.info(f"Connected to database: {self.db_path}")
 
-    async def close(self):
-        """Close database connection"""
-        if self.connection:
-            await self._run(self.connection.close)
-            logger.info("Database connection closed")
+    def close(self, timeout: float = 0.5) -> bool:
+        """Close the connection without using the event loop.
+
+        Called while the plugin is being stopped, when awaiting anything may
+        never return (see Plugin._on_stop_signal). Waits at most `timeout` for a
+        running database call. If that isn't enough the connection is left to
+        the end of the process, which SQLite handles safely.
+        """
+        if not self.connection:
+            return True
+        if not self._lock.acquire(timeout=timeout):
+            logger.warning("Database is busy, leaving the connection open")
+            return False
+        try:
+            self.connection.close()
+            self.connection = None
+        finally:
+            self._lock.release()
+        logger.info("Database connection closed")
+        return True
 
     def _init_schema_sync(self, conn):
         """Synchronous schema initialization"""
@@ -120,6 +135,16 @@ class Database:
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            )
+        """)
+
+        # When a game was last checked against Steam and HowLongToBeat, and
+        # whether both answered. Lets the startup sync skip unchanged games.
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS sync_checks (
+                appid TEXT PRIMARY KEY,
+                checked_at INTEGER NOT NULL,
+                complete BOOLEAN NOT NULL
             )
         """)
 
@@ -465,6 +490,47 @@ class Database:
 
         rows = await self._run(self._get_all_game_stats_sync, self.connection, include_hidden)
         return [{"appid": row["appid"]} for row in rows]
+
+    # Sync checks
+    def _mark_checked_sync(self, conn, appid: str, checked_at: int, complete: bool):
+        conn.execute("""
+            INSERT INTO sync_checks (appid, checked_at, complete) VALUES (?, ?, ?)
+            ON CONFLICT(appid) DO UPDATE SET
+                checked_at = excluded.checked_at,
+                complete = excluded.complete
+        """, (appid, checked_at, int(complete)))
+        conn.commit()
+
+    async def mark_checked(self, appid: str, complete: bool) -> bool:
+        """Remember that a game was synced just now"""
+        if not self.connection:
+            return False
+        try:
+            await self._run(self._mark_checked_sync, self.connection, appid, int(time.time()), complete)
+            return True
+        except Exception as e:
+            logger.error(f"Failed to store the sync check of {appid}: {e}")
+            return False
+
+    def _get_sync_state_sync(self, conn):
+        return conn.execute("""
+            SELECT s.appid, s.game_name, s.playtime_minutes, s.total_achievements,
+                   s.unlocked_achievements, s.is_hidden, s.rt_last_time_played,
+                   s.tracked_playtime_seconds, t.tag, t.is_manual,
+                   h.appid IS NOT NULL AS has_hltb, h.main_story,
+                   c.checked_at, c.complete
+            FROM game_stats s
+            LEFT JOIN game_tags t ON t.appid = s.appid
+            LEFT JOIN hltb_cache h ON h.appid = s.appid
+            LEFT JOIN sync_checks c ON c.appid = s.appid
+        """).fetchall()
+
+    async def get_sync_state(self) -> Dict[str, Dict[str, Any]]:
+        """Everything needed to decide which games changed, in one query"""
+        if not self.connection:
+            return {}
+        rows = await self._run(self._get_sync_state_sync, self.connection)
+        return {row["appid"]: dict(row) for row in rows}
 
     # Settings operations
     def _get_setting_sync(self, conn, key: str):

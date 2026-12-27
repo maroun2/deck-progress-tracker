@@ -91,9 +91,14 @@ class HLTBService:
             return []
 
     async def search_game(self, game_name: str) -> Optional[Dict[str, Any]]:
-        """Search HLTB for game completion times"""
+        """Search HLTB for game completion times.
+
+        Returns {} when HLTB answered but has no match (or the name isn't a
+        game), and None when there was no usable answer (offline, rate
+        limit), so the caller knows whether to ask again soon.
+        """
         if not game_name or game_name.startswith("Unknown"):
-            return None
+            return {}
 
         # Skip non-game entries (Proton, Steam Runtime, etc.)
         skip_patterns = [
@@ -103,7 +108,7 @@ class HLTBService:
         name_lower = game_name.lower()
         for pattern in skip_patterns:
             if pattern in name_lower:
-                return None
+                return {}
 
         try:
             search_name = _sanitize_query(game_name)
@@ -113,12 +118,14 @@ class HLTBService:
             # otherwise tank the similarity score against HLTB's normally
             # cased title and drop below the match threshold.
             results = await self._hltb.async_search(search_name, similarity_case_sensitive=False)
-            if not results:
+            if results is None:
                 return None
+            if not results:
+                return {}
 
             best_match = max(results, key=lambda entry: entry.similarity)
             if best_match.similarity < self.min_similarity:
-                return None
+                return {}
 
             logger.info(f"HLTB: {best_match.game_name} (similarity: {best_match.similarity:.2f})")
 

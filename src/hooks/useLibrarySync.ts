@@ -52,11 +52,11 @@ async function startManualSync(): Promise<void> {
   setManual({ running: true });
   showManualMessage(translate('sync.starting'));
   try {
-    const result = await syncLibraryProgressive((current, total) => {
+    const result = await syncLibraryProgressive({ onProgress: (current, total) => {
       const refresh = current % 10 === 0 || current === total;
       showManualMessage(translate('sync.progress', { current, total }));
       if (refresh) setManual({ tick: manual.tick + 1 });
-    });
+    } });
     if (!result.success) {
       throw new Error(result.error || 'Unknown');
     }

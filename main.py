@@ -7,6 +7,8 @@ Decky Loader plugin for automatic game tagging
 import os
 import sys
 import asyncio
+import logging
+import signal
 import time
 from pathlib import Path
 from typing import Optional, Dict, Any, List
@@ -140,6 +142,7 @@ if not DECKY_VERSION_SUPPORTED:
 try:
     from database import Database
     from steam_data import SteamDataService
+    from sync_rules import auto_tag, is_non_steam, sync_reason
     logger.info("Core backend modules imported successfully")
 except ImportError as e:
     logger.error(f"Core import failed: {e}")
@@ -188,6 +191,7 @@ class Plugin:
     async def _main(self):
         """Initialize plugin on load"""
         logger.info("Deck Progress Tracker plugin starting...")
+        signal.signal(signal.SIGTERM, self._on_stop_signal)
 
         # Get plugin data directory
         self.plugin_dir = os.environ.get(
@@ -235,19 +239,33 @@ class Plugin:
 
     async def _unload(self):
         """Cleanup on plugin unload"""
-        logger.info("Unloading plugin...")
+        # Must not await anything, see _on_stop_signal
+        self._stop()
 
-        # Cancel background task
+    def _stop(self):
+        """Release everything, without using the event loop"""
+        logger.info("Unloading plugin...")
         if hasattr(self, 'dropped_task'):
             self.dropped_task.cancel()
-            try:
-                await self.dropped_task
-            except asyncio.CancelledError:
-                pass
-            logger.info("Stopped background task for dropped games checking")
-
         if hasattr(self, 'db'):
-            await self.db.close()
+            self.db.close()
+
+    def _on_stop_signal(self, signum, frame):
+        """End the process at once when Decky Loader asks for it.
+
+        The loader sends SIGTERM and closes our socket right after it. Its
+        read loop in this process then spins on the closed socket and never
+        gives the event loop another turn, so the regular way (_unload called
+        from the event loop) often doesn't start or doesn't finish, and the
+        loader kills the process after 5 seconds. A signal handler runs even
+        then. Leaving with os._exit also skips waiting for web requests that
+        are still running in threads.
+        """
+        try:
+            self._stop()
+            logging.shutdown()
+        finally:
+            os._exit(0)
 
     async def _dropped_games_checker(self):
         """Background task that runs daily to check and tag dropped games"""
@@ -337,55 +355,12 @@ class Plugin:
 
         Note: Hidden games (non-Steam apps without HLTB) are filtered at sync level.
         """
-        # Get game statistics
         stats = await self.db.get_game_stats(appid)
         if not stats:
             return None
-
-        # Get HLTB data
         hltb = await self.db.get_hltb_cache(appid)
-
-        # Get settings
         settings = await self.db.get_all_settings()
-        in_progress_threshold = settings.get('in_progress_threshold', 30)  # Default 30 min
-        mastered_threshold = settings.get('mastered_threshold', 85)  # Default 85%
-
-        # Priority 1: Mastered (achievement percentage >= mastered_threshold)
-        # Calculate percentage from total/unlocked since it's not stored in DB
-        total_achievements = stats.get('total_achievements', 0)
-        unlocked_achievements = stats.get('unlocked_achievements', 0)
-        if total_achievements > 0:
-            achievement_percentage = (unlocked_achievements / total_achievements) * 100
-        else:
-            achievement_percentage = 0
-
-        if achievement_percentage >= mastered_threshold:
-            return "mastered"
-
-        # Priority 2: Completed (beat main story - playtime >= main_story)
-        if hltb and hltb.get('main_story'):
-            main_story_hours = hltb['main_story']
-            main_story_minutes = main_story_hours * 60
-
-            if stats['playtime_minutes'] >= main_story_minutes:
-                return "completed"
-
-        # Priority 3: Dropped (not played for over 1 year)
-        # Only check if game was played before (has rt_last_time_played)
-        # Don't override mastered/completed above
-        rt_last_time_played = stats.get('rt_last_time_played')
-        if rt_last_time_played and rt_last_time_played > 0:
-            import time
-            current_time = int(time.time())
-            one_year_seconds = 365 * 24 * 60 * 60
-            if current_time - rt_last_time_played > one_year_seconds:
-                return "dropped"
-
-        # Priority 4: In Progress (played >= threshold)
-        if stats['playtime_minutes'] >= in_progress_threshold:
-            return "in_progress"
-
-        return None  # No tag (backlog)
+        return auto_tag(stats, hltb, settings, time.time())
 
     async def sync_game_tags(self, appid: str, force: bool = False) -> Dict[str, Any]:
         """Sync tags for a single game"""
@@ -859,6 +834,9 @@ class Plugin:
             playtime_minutes = int(float(game_data.get('playtime_minutes', 0) or 0))
             rt_last_time_played = game_data.get('rt_last_time_played')
 
+            # False when Steam gave no answer about achievements
+            achievements_answered = bool(params.get('achievements_answered', True))
+
             # Extract achievement data if present
             if achievement_data and achievement_data.get('total', 0) > 0:
                 total_achievements = achievement_data.get('total')
@@ -873,7 +851,7 @@ class Plugin:
             result = await Plugin.sync_game_with_playtime(
                 self, appid, playtime_minutes,
                 total_achievements, unlocked_achievements, achievement_percentage,
-                game_name, rt_last_time_played, is_tool
+                game_name, rt_last_time_played, is_tool, achievements_answered
             )
 
             return {
@@ -901,6 +879,36 @@ class Plugin:
                 self.sync_in_progress = False
                 self.sync_current = 0
                 self.sync_total = 0
+
+    async def plan_library_sync(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Which games of the library changed since they were last synced.
+
+        `params['games']` maps appid to what Steam's frontend reports now:
+        playtime_minutes, rt_last_time_played, is_tool, name, achievements.
+        """
+        try:
+            games = params.get('games') or {}
+            settings = await self.db.get_all_settings()
+            state = await self.db.get_sync_state()
+            now = time.time()
+            due = []
+            reasons: Dict[str, int] = {}
+            for appid, game in games.items():
+                stored = state.get(appid)
+                known_minutes = 0
+                if stored and is_non_steam(appid):
+                    known_minutes = max(
+                        await self.steam_service.get_game_playtime(appid),
+                        (stored.get('tracked_playtime_seconds') or 0) // 60)
+                reason = sync_reason(appid, game, stored, settings, now, known_minutes)
+                if reason:
+                    due.append(appid)
+                    reasons[reason] = reasons.get(reason, 0) + 1
+            logger.info(f"Library sync plan: {len(due)} of {len(games)} games to sync {reasons or ''}")
+            return {"success": True, "due": due}
+        except Exception as e:
+            logger.error(f"Failed to plan the library sync: {e}")
+            return {"success": False, "error": str(e)}
 
     async def get_all_games(self) -> Dict[str, Any]:
         """Get list of all games for frontend to fetch playtime"""
@@ -1109,7 +1117,7 @@ class Plugin:
 
         return None
 
-    async def sync_game_with_playtime(self, appid: str, playtime_minutes: int, total_achievements: int = None, unlocked_achievements: int = None, achievement_percentage: float = None, frontend_game_name: str = None, rt_last_time_played: int = None, is_tool: bool = False) -> Dict[str, Any]:
+    async def sync_game_with_playtime(self, appid: str, playtime_minutes: int, total_achievements: int = None, unlocked_achievements: int = None, achievement_percentage: float = None, frontend_game_name: str = None, rt_last_time_played: int = None, is_tool: bool = False, achievements_answered: bool = True) -> Dict[str, Any]:
         """Sync a single game using frontend-provided playtime, achievements, name, and last played timestamp
 
         NOTE: Achievement params can be None if frontend doesn't have data.
@@ -1165,10 +1173,13 @@ class Plugin:
         # 2. Cache exists but has no main_story data (might have failed before)
         cached_hltb = await self.db.get_hltb_cache(appid)
         should_fetch_hltb = not cached_hltb or not cached_hltb.get('main_story')
+        hltb_answered = True
 
         if should_fetch_hltb:
             logger.info(f"  Fetching HLTB for: {game_name} (cached={bool(cached_hltb)}, has_main_story={cached_hltb.get('main_story') if cached_hltb else None})")
             hltb_data = await self.hltb_service.search_game(game_name)
+            # Without the bundled libraries asking again soon is pointless
+            hltb_answered = hltb_data is not None or not getattr(self.hltb_service, "available", True)
             if hltb_data:
                 # Cache any match, also one without completion times (MMOs and
                 # endless games like World of Warcraft: Forever have an HLTB
@@ -1235,6 +1246,8 @@ class Plugin:
                     await self.db.set_tag(appid, calculated_tag, is_manual=False)
                     logger.info(f"  -> Tag set: {calculated_tag}")
                     tag_changed = True
+
+        await self.db.mark_checked(appid, complete=hltb_answered and achievements_answered)
 
         result = await self.db.get_tag(appid) or {}
         result['tag_changed'] = tag_changed

@@ -32,6 +32,7 @@ export interface SyncResult {
   success: boolean;
   total?: number;
   synced?: number;
+  unchanged?: number;  // Games skipped because nothing changed since their last sync
   new_tags?: number;  // Count of games that got new/changed tags
   errors?: number;
   error?: string;
@@ -319,8 +320,11 @@ export const getAchievementDataWithFallback = async (appids: string[]): Promise<
  *
  * This uses Steam's internal API that fetches achievement data from Steam servers,
  * which works even for uninstalled games or games not in the frontend cache.
+ *
+ * `answered` is false when Steam didn't reply in time, so the game can be
+ * asked about again soon. No data with `answered` true means no achievements.
  */
-export const fetchAchievementsOnDemand = async (appid: string): Promise<AchievementData | null> => {
+export const fetchAchievementsOnDemand = async (appid: string): Promise<{ data: AchievementData | null; answered: boolean }> => {
   const achievementCache = (window as any).appAchievementProgressCache;
   const mapCache = achievementCache?.m_achievementProgress?.mapCache;
 
@@ -328,10 +332,13 @@ export const fetchAchievementsOnDemand = async (appid: string): Promise<Achievem
     const existing = mapCache.get(parseInt(appid));
     if (existing && existing.total > 0) {
       return {
-        total: existing.total,
-        unlocked: existing.unlocked || 0,
-        percentage: existing.percentage || 0,
-        all_unlocked: existing.all_unlocked || false
+        data: {
+          total: existing.total,
+          unlocked: existing.unlocked || 0,
+          percentage: existing.percentage || 0,
+          all_unlocked: existing.all_unlocked || false
+        },
+        answered: true
       };
     }
   }
@@ -356,18 +363,17 @@ export const fetchAchievementsOnDemand = async (appid: string): Promise<Achievem
           const percentage = total > 0 ? (unlocked / total) * 100 : 0;
 
           return {
-            total,
-            unlocked,
-            percentage,
-            all_unlocked: total > 0 && unlocked === total
+            data: { total, unlocked, percentage, all_unlocked: total > 0 && unlocked === total },
+            answered: true
           };
         }
       }
     } catch (e: any) {
+      return { data: null, answered: false };
     }
   }
 
-  return null;
+  return { data: null, answered: true };
 };
 
 /**
@@ -421,11 +427,41 @@ export const syncSingleGameWithFrontendData = async (appid: string): Promise<{ s
 };
 
 /**
+ * The games that changed since their last sync, decided by the backend from
+ * data the frontend already has in memory. All of them if that fails.
+ */
+const selectChangedGames = async (appids: string[]): Promise<string[]> => {
+  try {
+    const [gameData, names, achievements] = await Promise.all([
+      getPlaytimeData(appids),
+      getGameNames(appids),
+      getAchievementData(appids),
+    ]);
+    const games: Record<string, any> = {};
+    for (const appid of appids) {
+      games[appid] = { ...gameData[appid], name: names[appid], achievements: achievements[appid] };
+    }
+    const plan = await call<[{ games: Record<string, any> }], { success: boolean; due?: string[] }>('plan_library_sync', { games });
+    return plan?.success && plan.due ? plan.due : appids;
+  } catch (e) {
+    return appids;
+  }
+};
+
+export interface ProgressiveSyncOptions {
+  onProgress?: (current: number, total: number, gameName?: string) => void;
+  /** Skip games that didn't change since their last sync. */
+  onlyChanged?: boolean;
+  /** Checked before every game, e.g. to stop when the plugin is unloaded. */
+  isCancelled?: () => boolean;
+}
+
+/**
  * Progressive sync - process one game at a time completely before moving to next
  * This provides immediate feedback and avoids long waits for achievement fetching
  */
 export const syncLibraryProgressive = async (
-  onProgress?: (current: number, total: number, gameName?: string) => void
+  { onProgress, onlyChanged = false, isCancelled = () => false }: ProgressiveSyncOptions = {}
 ): Promise<SyncResult> => {
   try {
     const settingsResult = await call<[], { settings: { source_all_owned?: boolean } }>('get_settings');
@@ -472,19 +508,25 @@ export const syncLibraryProgressive = async (
       return { success: true, total: 0, synced: 0, errors: 0 };
     }
 
+    const libraryTotal = appids.length;
+    if (onlyChanged) appids = await selectChangedGames(appids);
+    const unchanged = libraryTotal - appids.length;
+
     const total = appids.length;
     let synced = 0;
     let errors = 0;
     let newTags = 0;
 
     for (let i = 0; i < appids.length; i++) {
+      if (isCancelled()) return { success: false, error: 'Cancelled' };
       const appid = appids[i];
 
       try {
         const gameData = await getPlaytimeData([appid]);
         const gameInfo = gameData[appid] || { playtime_minutes: 0, rt_last_time_played: null, is_tool: false };
 
-        const achievementData = await fetchAchievementsOnDemand(appid);
+        const achievements = await fetchAchievementsOnDemand(appid);
+        if (isCancelled()) return { success: false, error: 'Cancelled' };
 
         const gameNames = await getGameNames([appid]);
         const gameName = gameNames[appid] || `Game ${appid}`;
@@ -496,7 +538,8 @@ export const syncLibraryProgressive = async (
         const result = await call<[any], any>('sync_single_game_with_data', {
           appid,
           game_data: gameInfo,
-          achievement_data: achievementData,
+          achievement_data: achievements.data,
+          achievements_answered: achievements.answered,
           game_name: gameName,
           is_bulk_sync: true,
           current_index: i + 1,
@@ -519,12 +562,13 @@ export const syncLibraryProgressive = async (
       }
     }
 
-    notifyTagsChanged();
+    if (total > 0) notifyTagsChanged();
 
     return {
       success: true,
-      total,
+      total: libraryTotal,
       synced,
+      unchanged,
       new_tags: newTags,
       errors
     };

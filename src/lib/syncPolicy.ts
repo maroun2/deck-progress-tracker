@@ -37,7 +37,8 @@ export function shouldNotify(mode: SyncNotificationMode, kind: NotificationKind,
 }
 
 /**
- * A startup sync only counts as done if it actually synced something.
+ * A startup sync only counts as done if it synced something or found the
+ * library unchanged.
  * Right after boot Steam can report an empty library or every game can
  * fail, which is worth a quiet retry rather than a success toast.
  */
@@ -48,7 +49,7 @@ export function classifySyncResult(result: SyncResult | null | undefined): { ok:
   if (!result.total) {
     return { ok: false, error: 'No games found yet' };
   }
-  if (!result.synced) {
+  if (!result.synced && !result.unchanged) {
     return { ok: false, error: `0 of ${result.total} games synced` };
   }
   return { ok: true };
@@ -102,10 +103,13 @@ export async function runStartupSync(deps: StartupSyncDeps): Promise<{ ok: boole
       result = { success: false, error: e?.message || String(e) };
     }
 
+    if (deps.isDisposed()) return { ok: false, attempts: attempt };
+
     const outcome = classifySyncResult(result);
     if (outcome.ok) {
-      deps.log(`Startup sync attempt ${attempt} succeeded (${result.synced}/${result.total} games, ready=${ready})`);
-      await deps.notify('success', deps.successMessage(result));
+      deps.log(`Startup sync attempt ${attempt} succeeded (${result.synced} synced, ${result.unchanged ?? 0} unchanged of ${result.total} games, ready=${ready})`);
+      // Nothing changed, nothing to tell
+      if (result.synced) await deps.notify('success', deps.successMessage(result));
       return { ok: true, attempts: attempt };
     }
 

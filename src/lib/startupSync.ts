@@ -74,7 +74,7 @@ export function startStartupSync(isDisposed: () => boolean): Promise<unknown> {
     sync: async (attempt) => {
       const fail = debugOverrides().failSyncAttempts ?? 0;
       if (attempt <= fail) return { success: false, error: `Simulated failure (debug, attempt ${attempt}/${fail})` } as SyncResult;
-      return syncLibraryProgressive();
+      return syncLibraryProgressive({ onlyChanged: true, isCancelled: isDisposed });
     },
     notify,
     sleep,
