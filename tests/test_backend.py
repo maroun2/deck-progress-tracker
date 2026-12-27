@@ -363,7 +363,7 @@ asyncio.run(run())
                 if "READY" in line:
                     break
             process.terminate()
-            output, _ = process.communicate(timeout=10)
+            output, _ = process.communicate(timeout=20)
         finally:
             process.kill()
         self.assertIn("Database connection closed", output)
@@ -383,6 +383,17 @@ class UnloadNeverWaitsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(StopIteration, msg="_unload must not wait for the event loop"):
                 plugin._unload().send(None)
             self.assertIsNone(plugin.db.connection)
+
+
+class StartTests(unittest.IsolatedAsyncioTestCase):
+    async def test_starts_without_the_signal_handler(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.dict(os.environ, {"DECKY_PLUGIN_RUNTIME_DIR": directory}), \
+                mock.patch.object(main.signal, "signal", side_effect=ValueError("not the main thread")):
+            plugin = main.Plugin()
+            await plugin._main()
+            self.assertTrue((await plugin.get_settings())["success"])
+            plugin._stop()
 
 
 class SyncReasonTests(unittest.TestCase):

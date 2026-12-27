@@ -191,7 +191,11 @@ class Plugin:
     async def _main(self):
         """Initialize plugin on load"""
         logger.info("Deck Progress Tracker plugin starting...")
-        signal.signal(signal.SIGTERM, self._on_stop_signal)
+        try:
+            signal.signal(signal.SIGTERM, self._on_stop_signal)
+        except Exception as e:
+            # Stopping is slower then, everything else works
+            logger.warning(f"Could not install the stop signal handler: {e}")
 
         # Get plugin data directory
         self.plugin_dir = os.environ.get(
