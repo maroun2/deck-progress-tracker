@@ -13,6 +13,7 @@ import { MainPanel } from './components/MainPanel';
 import patchLibraryApp from './lib/patchLibraryApp';
 import { patchLibraryCapsules } from './lib/patchLibraryCapsules';
 import { initLibraryBadgeStore } from './lib/libraryBadgeStore';
+import { logFrontend } from './lib/notifications';
 import { startStartupSync } from './lib/startupSync';
 import { startAchievementCacheWatcher, stopAchievementCacheWatcher } from './lib/achievementCacheWatcher';
 import { startPlaySessionTracking } from './lib/playSessionTracker';
@@ -68,12 +69,9 @@ export default definePlugin(() => {
     // Tag badges on every game capsule (library grid, collections, Home)
     try {
       stopLibraryBadgeStore = initLibraryBadgeStore();
-      unpatchLibraryCapsules = patchLibraryCapsules();
-      if (!unpatchLibraryCapsules) {
-        call<[string, string], unknown>('log_frontend', 'warn', 'Library capsule component not found - library tile badges disabled').catch(() => {});
-      }
+      unpatchLibraryCapsules = patchLibraryCapsules(logFrontend);
     } catch (error) {
-      call<[string, string], unknown>('log_frontend', 'error', `Library capsule patch failed: ${error}`).catch(() => {});
+      logFrontend('error', `Library capsule patch failed: ${error}`);
     }
   })();
 
