@@ -1263,26 +1263,20 @@ class Plugin:
         try:
             all_tags = await self.db.get_all_tags()
             logger.info(f"[get_all_tags_with_names] all_tags count: {len(all_tags) if all_tags else 0}")
-            if all_tags:
-                logger.info(f"[get_all_tags_with_names] all_tags sample (first 3): {all_tags[:3]}")
 
             result = []
             for tag_entry in all_tags:
-                logger.info(f"[get_all_tags_with_names] tag_entry: {tag_entry}")
                 appid = tag_entry['appid']
                 stats = await self.db.get_game_stats(appid)
-                logger.info(f"[get_all_tags_with_names] stats: {stats}")
 
                 # Skip hidden games UNLESS they have a manual tag
                 # (user explicitly tagged them, so they want to see them)
                 is_hidden = stats.get('is_hidden', False) if stats else False
                 is_manual = tag_entry.get('is_manual', False)
                 if is_hidden and not is_manual:
-                    logger.info(f"[get_all_tags_with_names] skipping hidden non-Steam app: {appid}")
                     continue
 
                 game_name = stats.get('game_name') if stats else None
-                logger.info(f"[get_all_tags_with_names] game_name: {game_name}")
 
                 # If no name in stats, try to get it from Steam/shortcuts
                 if not game_name or game_name.startswith('Unknown Game') or game_name.startswith('Game '):
@@ -1300,8 +1294,6 @@ class Plugin:
             result.sort(key=lambda x: (tag_order.get(x['tag'], 99), x['game_name'].lower()))
 
             logger.info(f"[get_all_tags_with_names] returning {len(result)} games")
-            if result:
-                logger.info(f"[get_all_tags_with_names] result sample (first 3): {result[:3]}")
             return {'success': True, 'games': result}
         except Exception as e:
             logger.error(f"Error getting all tags with names: {e}")
@@ -1372,8 +1364,6 @@ class Plugin:
             result.sort(key=lambda x: x['game_name'].lower())
 
             logger.info(f"[get_backlog_games] returning {len(result)} games")
-            if result:
-                logger.info(f"[get_backlog_games] result sample (first 3): {result[:3]}")
             return {'success': True, 'games': result}
         except Exception as e:
             logger.error(f"Error getting backlog games: {e}")

@@ -16,6 +16,7 @@ import { useTranslation, TranslationKey } from '../i18n';
 import { CustomizableTagType, resolveTagLabel, resolveTagColor } from '../lib/tagCustomization';
 import { usePluginSettings } from '../hooks/usePluginSettings';
 import { useLibrarySync } from '../hooks/useLibrarySync';
+import { LIST_PAGE_SIZE, pageOf } from '../lib/pagedList';
 import { SettingsPanel, focusFirstButton } from './SettingsPanel';
 
 const BACKLOG_COLOR = '#888';
@@ -76,6 +77,10 @@ const TagListsPanel: FC<{ onOpenSettings: () => void; focusSettings: boolean }> 
   const [backlogGames, setBacklogGames] = useState<TaggedGame[]>([]);
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
   const [loadingBacklog, setLoadingBacklog] = useState(false);
+  // How many rows each open list shows, and the first row added by "Show more"
+  const [shownCount, setShownCount] = useState<Record<string, number>>({});
+  const [focusAppid, setFocusAppid] = useState<string | null>(null);
+  const focusMarkerRef = useRef<HTMLDivElement>(null);
 
   const prevStatsRef = useRef<string>('');
   const prevGamesRef = useRef<string>('');
@@ -117,9 +122,21 @@ const TagListsPanel: FC<{ onOpenSettings: () => void; focusSettings: boolean }> 
     return () => clearInterval(interval);
   }, []);
 
+  // Without this the focus stays on the button below the new rows, and the
+  // player would have to scroll back up to read them.
+  useEffect(() => {
+    if (focusAppid) {
+      return focusFirstButton(focusMarkerRef.current?.nextElementSibling as HTMLElement | null);
+    }
+    return undefined;
+  }, [focusAppid]);
+
   const toggleSection = async (tagType: string) => {
     const willExpand = !expandedSections[tagType];
     setExpandedSections(prev => ({ ...prev, [tagType]: willExpand }));
+    // A list opens with its first page again
+    setShownCount(prev => ({ ...prev, [tagType]: LIST_PAGE_SIZE }));
+    setFocusAppid(null);
 
     if (tagType === 'backlog' && willExpand && backlogGames.length === 0) {
       setLoadingBacklog(true);
@@ -148,6 +165,7 @@ const TagListsPanel: FC<{ onOpenSettings: () => void; focusSettings: boolean }> 
             const games = isBacklog ? backlogGames : (groupedGames[tagType!] || []);
             const count = isBacklog ? (stats?.backlog || 0) : games.length;
             const isExpanded = !!expandedSections[tagType!];
+            const page = pageOf(games, shownCount[tagType!]);
             const label = isBacklog ? t(TAG_LABEL_KEY[tagType!]) : resolveTagLabel(tagType as CustomizableTagType, settings, t);
             const color = isBacklog ? BACKLOG_COLOR : resolveTagColor(tagType as CustomizableTagType, settings);
 
@@ -174,23 +192,39 @@ const TagListsPanel: FC<{ onOpenSettings: () => void; focusSettings: boolean }> 
                   </div>
                 )}
 
-                {isExpanded && games.length > 0 && games.map(game => (
-                  <PanelSectionRow key={game.appid}>
+                {isExpanded && page.visible.map(game => (
+                  <React.Fragment key={game.appid}>
+                    {game.appid === focusAppid && <div ref={focusMarkerRef} />}
+                    <PanelSectionRow>
+                      <ButtonItem
+                        layout="below"
+                        onClick={() => { Navigation.Navigate(`/library/app/${game.appid}`); Navigation.CloseSideMenus(); }}
+                        {...({ style: { width: '100%', overflow: 'hidden' } } as object)}
+                      >
+                        <div style={{ display: 'table', tableLayout: 'fixed', width: '100%' }}>
+                          <div style={styles.gameItemContent}>
+                            <span style={{ ...styles.smallDot, backgroundColor: (game.tag as string) === 'backlog' ? BACKLOG_COLOR : resolveTagColor(game.tag as CustomizableTagType, settings) }} />
+                            <span style={styles.gameName}>{game.game_name}</span>
+                            {game.is_manual && <span style={styles.manualBadge}>{t('settings.manual')}</span>}
+                          </div>
+                        </div>
+                      </ButtonItem>
+                    </PanelSectionRow>
+                  </React.Fragment>
+                ))}
+                {isExpanded && page.left > 0 && (
+                  <PanelSectionRow>
                     <ButtonItem
                       layout="below"
-                      onClick={() => { Navigation.Navigate(`/library/app/${game.appid}`); Navigation.CloseSideMenus(); }}
-                      {...({ style: { width: '100%', overflow: 'hidden' } } as object)}
+                      onClick={() => {
+                        setFocusAppid(games[page.visible.length].appid);
+                        setShownCount(prev => ({ ...prev, [tagType!]: page.visible.length + LIST_PAGE_SIZE }));
+                      }}
                     >
-                      <div style={{ display: 'table', tableLayout: 'fixed', width: '100%' }}>
-                        <div style={styles.gameItemContent}>
-                          <span style={{ ...styles.smallDot, backgroundColor: (game.tag as string) === 'backlog' ? BACKLOG_COLOR : resolveTagColor(game.tag as CustomizableTagType, settings) }} />
-                          <span style={styles.gameName}>{game.game_name}</span>
-                          {game.is_manual && <span style={styles.manualBadge}>{t('settings.manual')}</span>}
-                        </div>
-                      </div>
+                      {t('settings.showMore', { count: page.left })}
                     </ButtonItem>
                   </PanelSectionRow>
-                ))}
+                )}
                 {isExpanded && games.length === 0 && !loadingBacklog && <div style={styles.emptySection}>{t('settings.noGamesFound')}</div>}
               </React.Fragment>
             );

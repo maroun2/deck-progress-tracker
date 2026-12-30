@@ -5,6 +5,7 @@ export const en = {
   // Settings - Library section
   'settings.library': 'Library',
   'settings.noGamesFound': 'No games found',
+  'settings.showMore': 'Show more ({count} left)',
   'settings.manual': 'manual',
 
   // Library sync (main panel)

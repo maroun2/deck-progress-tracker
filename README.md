@@ -26,6 +26,13 @@ Steam tools and apps (dedicated servers, SDKs, redistributables, etc.) are autom
 - **Full gamepad navigation** throughout the badge, tag dialog, and Settings panel
 - Automatically filters out non-game Steam tools/apps from your library
 
+## What leaves your Deck
+
+- **HowLongToBeat** (howlongtobeat.com) gets the names of your games, non-Steam games included, to look up completion times. A manual search sends what you type.
+- **Steam store** (store.steampowered.com) gets the app ID of a game whose name is not known locally.
+
+Tags, playtime and settings are stored on the Deck only.
+
 ## Screenshots
 
 ![Library badges](assets/library-badges.png)

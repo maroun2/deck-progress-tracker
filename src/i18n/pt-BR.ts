@@ -7,6 +7,7 @@ export const ptBR: Record<TranslationKey, string> = {
   // Settings - Library section
   'settings.library': 'Biblioteca',
   'settings.noGamesFound': 'Nenhum jogo encontrado',
+  'settings.showMore': 'Mostrar mais ({count} restantes)',
   'settings.manual': 'manual',
 
   // Library sync (main panel)

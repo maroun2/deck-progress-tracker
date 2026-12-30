@@ -492,6 +492,28 @@ class LibraryPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([state[i]["complete"] for i in "012"], [0, 0, 1])
 
 
+class PanelLoggingTests(unittest.IsolatedAsyncioTestCase):
+    """The open panel asks for the lists every 10 s; the log must not grow
+    with the size of the library."""
+
+    async def test_list_calls_log_a_fixed_number_of_lines(self):
+        ids = [str(n) for n in range(200)]
+        db = mock.Mock()
+        db.get_all_tags = mock.AsyncMock(
+            return_value=[{'appid': i, 'tag': 'completed'} for i in ids[:100]])
+        db.get_game_stats = mock.AsyncMock(return_value={'game_name': 'Name'})
+        db.get_all_game_stats = mock.AsyncMock(return_value=[{'appid': i} for i in ids])
+        plugin = make_plugin(db)
+
+        with self.assertLogs(main.logger, level='DEBUG') as logs:
+            tagged = await plugin.get_all_tags_with_names()
+            backlog = await plugin.get_backlog_games()
+
+        self.assertEqual(len(tagged['games']), 100)
+        self.assertEqual(len(backlog['games']), 100)
+        self.assertLess(len(logs.records), 12)
+
+
 class PureFunctionTests(unittest.TestCase):
     def test_parse_vdf_nested(self):
         data = steam_data.parse_vdf('"AppState"\n{\n  "appid" "10"\n  "name" "Counter-Strike"\n  "x" { "y" "1" }\n}')
