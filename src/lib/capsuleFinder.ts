@@ -63,6 +63,12 @@ export function findInExports(module: any): any | null {
   return onlyOne(new Set(Object.keys(module).map((name) => read(module, name)).filter(isFunctionMemo)));
 }
 
+/** The function behind a component: itself, or the one a memo wraps. */
+function componentFunction(value: any) {
+  if (typeof value === 'function') return value;
+  return isFunctionMemo(value) ? value.type : null;
+}
+
 export function findByUsage(scope: any): any | null {
   if (!scope) return null;
   const names = Object.keys(scope);
@@ -71,7 +77,7 @@ export function findByUsage(scope: any): any | null {
   const found = new Set<any>();
   for (const name of names) {
     const value = read(scope, name);
-    const fn = typeof value === 'function' ? value : isFunctionMemo(value) ? value.type : null;
+    const fn = componentFunction(value);
     if (!fn) continue;
     let source: string;
     try {

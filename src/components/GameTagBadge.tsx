@@ -17,6 +17,7 @@ import { syncSingleGameWithFrontendData } from '../lib/syncUtils';
 import { getLibraryBadgeState, notifyTagsChanged, subscribeLibraryBadges } from '../lib/libraryBadgeStore';
 import { PluginSettings, BADGE_SETTINGS_UPDATED_EVENT } from '../types';
 import { useTranslation } from '../i18n';
+import { badgeTooltipKey, isBadgeVisible } from '../lib/badgeRules';
 
 const DEFAULT_BADGE_POSITION: Pick<PluginSettings, 'badge_position_h' | 'badge_position_v' | 'badge_overlap_offset'> = {
   badge_position_h: 'right',
@@ -220,16 +221,7 @@ export const GameTagBadge: FC<GameTagBadgeProps> = ({ appid }) => {
         }
 
         const className = (entry.target as Element).className;
-        const fullscreenMode =
-          className.includes(appDetailsHeaderClasses.FullscreenEnterStart) ||
-          className.includes(appDetailsHeaderClasses.FullscreenEnterActive) ||
-          className.includes(appDetailsHeaderClasses.FullscreenEnterDone) ||
-          className.includes(appDetailsHeaderClasses.FullscreenExitStart) ||
-          className.includes(appDetailsHeaderClasses.FullscreenExitActive);
-        const fullscreenAborted =
-          className.includes(appDetailsHeaderClasses.FullscreenExitDone);
-
-        setShow(!fullscreenMode || fullscreenAborted);
+        setShow(isBadgeVisible(className, appDetailsHeaderClasses as unknown as Record<string, string>));
       }
     });
 
@@ -262,9 +254,11 @@ export const GameTagBadge: FC<GameTagBadgeProps> = ({ appid }) => {
   const tagStyle = tagType ? TAG_STYLES[tagType] : null;
   const customColor = tagType ? resolveTagColor(tagType, tagCustomization) : null;
   const hasCustomColor = tagType ? !!(tagCustomization as Record<string, string>)[TAG_COLOR_SETTING_KEY[tagType]] : false;
-  const tooltip = tagStyle
-    ? tag?.is_manual ? t('badge.manualTagEdit') : t('badge.autoTagEdit')
-    : t('badge.clickToAddTag');
+  const tooltip = t(badgeTooltipKey(!!tagStyle, !!tag?.is_manual));
+  let background = NO_TAG_STYLE.background;
+  if (tagStyle) {
+    background = hasCustomColor ? customColor! : tagStyle.background;
+  }
 
   return (
     <div ref={ref} style={containerStyle}>
@@ -281,7 +275,7 @@ export const GameTagBadge: FC<GameTagBadgeProps> = ({ appid }) => {
             fontSize: '14px',
             fontWeight: 'bold',
             color: tagStyle ? 'white' : NO_TAG_STYLE.color,
-            background: tagStyle ? (hasCustomColor ? customColor! : tagStyle.background) : NO_TAG_STYLE.background,
+            background,
             border: tagStyle ? 'none' : NO_TAG_STYLE.border,
             boxShadow: '0 4px 6px rgba(0,0,0,0.3)',
             minWidth: 'auto',

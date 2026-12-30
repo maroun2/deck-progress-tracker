@@ -166,6 +166,7 @@ const TagListsPanel: FC<{ onOpenSettings: () => void; focusSettings: boolean }> 
             const count = isBacklog ? (stats?.backlog || 0) : games.length;
             const isExpanded = !!expandedSections[tagType!];
             const page = pageOf(games, shownCount[tagType!]);
+            const isEmpty = games.length === 0 && !loadingBacklog;
             const label = isBacklog ? t(TAG_LABEL_KEY[tagType!]) : resolveTagLabel(tagType as CustomizableTagType, settings, t);
             const color = isBacklog ? BACKLOG_COLOR : resolveTagColor(tagType as CustomizableTagType, settings);
 
@@ -225,7 +226,7 @@ const TagListsPanel: FC<{ onOpenSettings: () => void; focusSettings: boolean }> 
                     </ButtonItem>
                   </PanelSectionRow>
                 )}
-                {isExpanded && games.length === 0 && !loadingBacklog && <div style={styles.emptySection}>{t('settings.noGamesFound')}</div>}
+                {isExpanded && isEmpty && <div style={styles.emptySection}>{t('settings.noGamesFound')}</div>}
               </React.Fragment>
             );
           })}

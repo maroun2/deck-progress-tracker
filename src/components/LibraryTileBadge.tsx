@@ -13,6 +13,7 @@ import { TAG_STYLES } from './GameTag';
 import { LibraryBadgeTag, getLibraryBadgeState, refreshTagsIfStale, subscribeLibraryBadges } from '../lib/libraryBadgeStore';
 import { TAG_COLOR_SETTING_KEY } from '../lib/tagCustomization';
 import { LibraryBadgePosition } from '../types';
+import { tileTag } from '../lib/badgeRules';
 
 export const LIBRARY_BADGE_CLASS = 'dpt-library-badge';
 const STYLE_ELEMENT_ID = 'dpt-library-badge-style';
@@ -94,13 +95,13 @@ interface Derived {
 }
 
 function derive(appid: string): Derived {
-  const { position, showBacklog, tags, hidden, tagsLoaded, colors } = getLibraryBadgeState();
+  const state = getLibraryBadgeState();
+  const { position, colors } = state;
   // No tag = Backlog, for Steam games, non-Steam games and games not synced
   // yet. Apps the plugin hides (Steam tools, demos, Discord, browsers, ...)
   // get no badge at all.
   // The Backlog badge can be turned off in the settings.
-  const tag: LibraryBadgeTag | null =
-    !tagsLoaded || hidden[appid] ? null : tags[appid] || (showBacklog ? 'backlog' : null);
+  const tag = tileTag(state, appid);
   let background = '';
   if (tag === 'backlog') {
     background = BACKLOG_BACKGROUND;
