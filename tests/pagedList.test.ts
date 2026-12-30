@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { LIST_PAGE_SIZE, pageOf } from '../src/lib/pagedList.ts';
+import { LIST_PAGE_SIZE, isFocusTarget, pageOf } from '../src/lib/pagedList.ts';
 
 const games = (n: number) => Array.from({ length: n }, (_, i) => i);
 
@@ -23,4 +23,12 @@ test('asking for more pages ends with the whole list', () => {
     page = pageOf(all, page.visible.length + LIST_PAGE_SIZE);
   }
   assert.deepEqual(page.visible, all);
+});
+
+test('"Show more" focuses the row in its own section only', () => {
+  const target = { section: 'backlog', appid: '10' };
+  assert.equal(isFocusTarget(target, 'backlog', '10'), true);
+  assert.equal(isFocusTarget(target, 'completed', '10'), false);
+  assert.equal(isFocusTarget(target, 'backlog', '11'), false);
+  assert.equal(isFocusTarget(null, 'backlog', '10'), false);
 });

@@ -16,7 +16,7 @@ import { useTranslation, TranslationKey } from '../i18n';
 import { CustomizableTagType, resolveTagLabel, resolveTagColor } from '../lib/tagCustomization';
 import { usePluginSettings } from '../hooks/usePluginSettings';
 import { useLibrarySync } from '../hooks/useLibrarySync';
-import { LIST_PAGE_SIZE, pageOf } from '../lib/pagedList';
+import { FocusTarget, LIST_PAGE_SIZE, isFocusTarget, pageOf } from '../lib/pagedList';
 import { SettingsPanel, focusFirstButton } from './SettingsPanel';
 
 const BACKLOG_COLOR = '#888';
@@ -79,7 +79,7 @@ const TagListsPanel: FC<{ onOpenSettings: () => void; focusSettings: boolean }> 
   const [loadingBacklog, setLoadingBacklog] = useState(false);
   // How many rows each open list shows, and the first row added by "Show more"
   const [shownCount, setShownCount] = useState<Record<string, number>>({});
-  const [focusAppid, setFocusAppid] = useState<string | null>(null);
+  const [focusTarget, setFocusTarget] = useState<FocusTarget | null>(null);
   const focusMarkerRef = useRef<HTMLDivElement>(null);
 
   const prevStatsRef = useRef<string>('');
@@ -125,20 +125,22 @@ const TagListsPanel: FC<{ onOpenSettings: () => void; focusSettings: boolean }> 
   // Without this the focus stays on the button below the new rows, and the
   // player would have to scroll back up to read them.
   useEffect(() => {
-    if (focusAppid) {
+    if (focusTarget) {
       return focusFirstButton(focusMarkerRef.current?.nextElementSibling as HTMLElement | null);
     }
     return undefined;
-  }, [focusAppid]);
+  }, [focusTarget]);
 
   const toggleSection = async (tagType: string) => {
     const willExpand = !expandedSections[tagType];
     setExpandedSections(prev => ({ ...prev, [tagType]: willExpand }));
     // A list opens with its first page again
     setShownCount(prev => ({ ...prev, [tagType]: LIST_PAGE_SIZE }));
-    setFocusAppid(null);
+    setFocusTarget(null);
 
-    if (tagType === 'backlog' && willExpand && backlogGames.length === 0) {
+    // Loaded on every opening, because a sync moves games out of Backlog. The
+    // old rows stay until the new list arrives, so page and focus stay too.
+    if (tagType === 'backlog' && willExpand) {
       setLoadingBacklog(true);
       try {
         const res = await call<[], { success: boolean; games: TaggedGame[] }>('get_backlog_games');
@@ -166,7 +168,7 @@ const TagListsPanel: FC<{ onOpenSettings: () => void; focusSettings: boolean }> 
             const count = isBacklog ? (stats?.backlog || 0) : games.length;
             const isExpanded = !!expandedSections[tagType!];
             const page = pageOf(games, shownCount[tagType!]);
-            const isEmpty = games.length === 0 && !loadingBacklog;
+            const isEmpty = games.length === 0 && !(isBacklog && loadingBacklog);
             const label = isBacklog ? t(TAG_LABEL_KEY[tagType!]) : resolveTagLabel(tagType as CustomizableTagType, settings, t);
             const color = isBacklog ? BACKLOG_COLOR : resolveTagColor(tagType as CustomizableTagType, settings);
 
@@ -195,7 +197,7 @@ const TagListsPanel: FC<{ onOpenSettings: () => void; focusSettings: boolean }> 
 
                 {isExpanded && page.visible.map(game => (
                   <React.Fragment key={game.appid}>
-                    {game.appid === focusAppid && <div ref={focusMarkerRef} />}
+                    {isFocusTarget(focusTarget, tagType!, game.appid) && <div ref={focusMarkerRef} />}
                     <PanelSectionRow>
                       <ButtonItem
                         layout="below"
@@ -218,7 +220,7 @@ const TagListsPanel: FC<{ onOpenSettings: () => void; focusSettings: boolean }> 
                     <ButtonItem
                       layout="below"
                       onClick={() => {
-                        setFocusAppid(games[page.visible.length].appid);
+                        setFocusTarget({ section: tagType!, appid: games[page.visible.length].appid });
                         setShownCount(prev => ({ ...prev, [tagType!]: page.visible.length + LIST_PAGE_SIZE }));
                       }}
                     >
